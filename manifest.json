@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "sumoward.primary-mirror",
+  "name": "Primary Mirror",
+  "version": "1.0.0",
+  "author": "sumoward",
+  "description": "Mirror Wayland clipboard text to the primary selection for middle-click paste.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "PrimaryMirror.qml" },
+  "barWidget": {
+    "displayName": "Primary Mirror",
+    "category": "Utility",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

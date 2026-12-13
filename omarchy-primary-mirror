@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""Lightweight Wayland clipboard-to-primary selection mirror daemon and CLI for Omarchy."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Iterator, Protocol
+
+APP_NAME = "omarchy-primary-mirror"
+PLUGIN_ID = "sumoward.primary-mirror"
+VERSION = "1.0.0"
+
+DEFAULT_MAX_BYTES = 65536
+MIN_MAX_BYTES = 1
+MAX_ALLOWED_BYTES = 16 * 1024 * 1024
+
+DEFAULT_ALLOWED_MIME_TYPES = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+]
+
+DEFAULT_SENSITIVE_MIME_HINTS = [
+    "x-kde-passwordManagerHint",
+    "application/x-kde-passwordManagerHint",
+    "org.freedesktop.secret",
+    "application/x-bitwarden",
+    "application/x-keepass",
+    "x-keepass",
+    "x-1password",
+    "sensitive",
+]
+
+SYSTEMD_SERVICE_NAME = "omarchy-primary-mirror.service"
+
+
+def xdg_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+
+def xdg_state_home() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+
+
+def config_dir() -> Path:
+    return xdg_config_home() / "omarchy" / "primary-mirror"
+
+
+def state_dir() -> Path:
+    return xdg_state_home() / "omarchy" / "primary-mirror"
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def state_path() -> Path:
+    return state_dir() / "state.json"
+
+
+def pid_path() -> Path:
+    return state_dir() / "daemon.pid"
+
+
+def lock_path() -> Path:
+    return state_dir() / "mirror.lock"
+
+
+def systemd_unit_path() -> Path:
+    return xdg_config_home() / "systemd" / "user" / SYSTEMD_SERVICE_NAME
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "max_bytes": DEFAULT_MAX_BYTES,
+        "skip_sensitive": True,
+        "allowed_mime_types": list(DEFAULT_ALLOWED_MIME_TYPES),
+        "sensitive_mime_hints": list(DEFAULT_SENSITIVE_MIME_HINTS),
+    }
+
+
+def default_state() -> dict[str, Any]:
+    return {
+        "paused": False,
+        "mirrored_count": 0,
+        "skipped_count": 0,
+        "last_mirrored_hash": "",
+        "last_mirrored_bytes": 0,
+        "last_mirrored_at": 0,
+        "last_skip_reason": "",
+        "last_error": "",
+    }
+
+
+def atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def load_config(path: Path | None = None) -> dict[str, Any]:
+    cfg = default_config()
+    target = path or config_path()
+    if not target.exists():
+        return cfg
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+
+    max_bytes = raw.get("max_bytes", cfg["max_bytes"])
+    if isinstance(max_bytes, int) and not isinstance(max_bytes, bool):
+        cfg["max_bytes"] = max(MIN_MAX_BYTES, min(MAX_ALLOWED_BYTES, max_bytes))
+
+    skip_sensitive = raw.get("skip_sensitive", cfg["skip_sensitive"])
+    if isinstance(skip_sensitive, bool):
+        cfg["skip_sensitive"] = skip_sensitive
+
+    allowed = raw.get("allowed_mime_types")
+    if isinstance(allowed, list) and all(isinstance(x, str) and x.strip() for x in allowed):
+        cfg["allowed_mime_types"] = [x.strip() for x in allowed]
+
+    hints = raw.get("sensitive_mime_hints")
+    if isinstance(hints, list) and all(isinstance(x, str) and x.strip() for x in hints):
+        cfg["sensitive_mime_hints"] = [x.strip() for x in hints]
+
+    return cfg
+
+
+def save_config(cfg: dict[str, Any], path: Path | None = None) -> None:
+    atomic_write_json(path or config_path(), cfg, mode=0o600)
+
+
+def load_state(path: Path | None = None) -> dict[str, Any]:
+    st = default_state()
+    target = path or state_path()
+    if not target.exists():
+        return st
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return st
+    if not isinstance(raw, dict):
+        return st
+
+    for key, default_val in st.items():
+        val = raw.get(key, default_val)
+        if type(val) is type(default_val):
+            st[key] = val
+    return st
+
+
+def save_state(st: dict[str, Any], path: Path | None = None) -> None:
+    atomic_write_json(path or state_path(), st, mode=0o600)
+
+
+@contextmanager
+def state_lock(path: Path | None = None) -> Iterator[None]:
+    target = path or lock_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def is_sensitive_mime_list(mime_types: list[str], hints: list[str]) -> bool:
+    normalized_hints = [h.strip().lower() for h in hints if h.strip()]
+    if not normalized_hints:
+        return False
+    for mime in mime_types:
+        lower_mime = mime.strip().lower()
+        if not lower_mime:
+            continue
+        for hint in normalized_hints:
+            if lower_mime == hint or hint in lower_mime:
+                return True
+    return False
+
+
+def select_allowed_mime(mime_types: list[str], allowed: list[str]) -> str | None:
+    offered = {m.strip().lower(): m.strip() for m in mime_types if m.strip()}
+    for candidate in allowed:
+        key = candidate.strip().lower()
+        if key in offered:
+            return offered[key]
+    return None
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class ClipboardBackend(Protocol):
+    def list_types(self) -> list[str]: ...
+
+    def read_clipboard(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]: ...
+
+    def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None: ...
+
+    def write_primary(self, payload: bytes, mime_type: str = "text/plain;charset=utf-8") -> None: ...
+
+
+class WaylandClipboardBackend:
+    """Real Wayland clipboard backend using wl-paste and wl-copy with argv lists."""
+
+    def __init__(self, timeout: float = 2.0) -> None:
+        self.timeout = timeout
+
+    def list_types(self) -> list[str]:
+        proc = subprocess.run(
+            ["wl-paste", "--list-types"],
+            capture_output=True,
+            text=True,
+            timeout=self.timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+    def _read_bounded(self, argv: list[str], max_bytes: int) -> tuple[bytes, bool, int]:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        truncated = False
+        try:
+            while total < limit:
+                chunk = proc.stdout.read(min(8192, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > max_bytes:
+                truncated = True
+                proc.terminate()
+            try:
+                proc.wait(timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=self.timeout)
+        finally:
+            proc.stdout.close()
+        return b"".join(chunks), truncated, proc.returncode
+
+    def read_clipboard(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]:
+        data, truncated, code = self._read_bounded(
+            ["wl-paste", "--no-newline", "--type", mime_type],
+            max_bytes,
+        )
+        if truncated:
+            return data, True
+        if code != 0:
+            return b"", False
+        return data, False
+
+    def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None:
+        data, truncated, code = self._read_bounded(
+            ["wl-paste", "--primary", "--no-newline", "--type", mime_type],
+            max_bytes,
+        )
+        if truncated or code != 0:
+            return None
+        return data
+
+    def write_primary(self, payload: bytes, mime_type: str = "text/plain;charset=utf-8") -> None:
+        proc = subprocess.run(
+            ["wl-copy", "--primary", "--type", mime_type],
+            input=payload,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=self.timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(err or f"wl-copy exited with code {proc.returncode}")
+
+
+@dataclass
+class MirrorResult:
+    action: str  # "mirrored" | "skipped" | "error"
+    reason: str
+    bytes_mirrored: int = 0
+    digest: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "reason": self.reason,
+            "bytes_mirrored": self.bytes_mirrored,
+            "digest": self.digest,
+        }
+
+
+def mirror_once(
+    cfg: dict[str, Any],
+    st: dict[str, Any],
+    backend: ClipboardBackend,
+    *,
+    force: bool = False,
+    now_ts: int | None = None,
+) -> MirrorResult:
+    if st.get("paused", False) and not force:
+        st["last_skip_reason"] = "paused"
+        return MirrorResult(action="skipped", reason="paused")
+
+    try:
+        mime_types = backend.list_types()
+    except Exception as exc:
+        st["last_error"] = str(exc)
+        return MirrorResult(action="error", reason=f"list_types_failed: {exc}")
+
+    if not mime_types:
+        st["last_skip_reason"] = "empty"
+        return MirrorResult(action="skipped", reason="empty")
+
+    if cfg.get("skip_sensitive", True) and is_sensitive_mime_list(
+        mime_types, cfg.get("sensitive_mime_hints", DEFAULT_SENSITIVE_MIME_HINTS)
+    ):
+        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+        st["last_skip_reason"] = "sensitive_mime"
+        st["last_error"] = ""
+        return MirrorResult(action="skipped", reason="sensitive_mime")
+
+    chosen_mime = select_allowed_mime(
+        mime_types, cfg.get("allowed_mime_types", DEFAULT_ALLOWED_MIME_TYPES)
+    )
+    if chosen_mime is None:
+        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+        st["last_skip_reason"] = "unsupported_mime"
+        st["last_error"] = ""
+        return MirrorResult(action="skipped", reason="unsupported_mime")
+
+    max_bytes = int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))
+    try:
+        payload, truncated = backend.read_clipboard(chosen_mime, max_bytes)
+    except Exception as exc:
+        st["last_error"] = str(exc)
+        return MirrorResult(action="error", reason=f"read_clipboard_failed: {exc}")
+
+    if truncated or len(payload) > max_bytes:
+        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+        st["last_skip_reason"] = "oversized"
+        st["last_error"] = ""
+        return MirrorResult(action="skipped", reason="oversized")
+
+    if not payload:
+        st["last_skip_reason"] = "empty"
+        st["last_error"] = ""
+        return MirrorResult(action="skipped", reason="empty")
+
+    try:
+        payload.decode("utf-8")
+    except UnicodeDecodeError:
+        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+        st["last_skip_reason"] = "invalid_utf8"
+        st["last_error"] = ""
+        return MirrorResult(action="skipped", reason="invalid_utf8")
+
+    digest = sha256_hex(payload)
+
+    if digest == st.get("last_mirrored_hash", ""):
+        st["last_skip_reason"] = "duplicate"
+        st["last_error"] = ""
+        return MirrorResult(action="skipped", reason="duplicate", digest=digest)
+
+    try:
+        current_primary = backend.read_primary("text/plain;charset=utf-8", max_bytes)
+    except Exception:
+        current_primary = None
+
+    if current_primary is not None and sha256_hex(current_primary) == digest:
+        st["last_mirrored_hash"] = digest
+        st["last_skip_reason"] = "already_in_primary"
+        st["last_error"] = ""
+        return MirrorResult(action="skipped", reason="already_in_primary", digest=digest)
+
+    try:
+        backend.write_primary(payload, "text/plain;charset=utf-8")
+    except Exception as exc:
+        st["last_error"] = str(exc)
+        return MirrorResult(action="error", reason=f"write_primary_failed: {exc}")
+
+    st["mirrored_count"] = int(st.get("mirrored_count", 0)) + 1
+    st["last_mirrored_hash"] = digest
+    st["last_mirrored_bytes"] = len(payload)
+    st["last_mirrored_at"] = int(time.time()) if now_ts is None else now_ts
+    st["last_skip_reason"] = ""
+    st["last_error"] = ""
+    return MirrorResult(
+        action="mirrored",
+        reason="ok",
+        bytes_mirrored=len(payload),
+        digest=digest,
+    )
+
+
+def read_running_pid(path: Path | None = None) -> int | None:
+    target = path or pid_path()
+    if not target.exists():
+        return None
+    try:
+        raw = target.read_text(encoding="utf-8").strip()
+        pid = int(raw)
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    except PermissionError:
+        return pid
+    return pid
+
+
+def write_pid_file(pid: int, path: Path | None = None) -> None:
+    target = path or pid_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{pid}\n")
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def build_status_payload() -> dict[str, Any]:
+    cfg = load_config()
+    st = load_state()
+    pid = read_running_pid()
+    running = pid is not None
+    paused = bool(st["paused"])
+
+    if not running:
+        mode = "stopped"
+        label = "Stopped"
+        icon = "󰆏"
+    elif paused:
+        mode = "paused"
+        label = "Paused"
+        icon = "󰆏"
+    else:
+        mode = "active"
+        label = "Active"
+        icon = "󰅌"
+
+    unit_exists = systemd_unit_path().exists()
+    service_cmd = f"{APP_NAME} install-service"
+    tooltip_lines = [
+        f"Primary Mirror: {label}",
+        f"Mirrored copies: {st['mirrored_count']}",
+        f"Skip sensitive MIME: {'On' if cfg['skip_sensitive'] else 'Off'}",
+        f"Max payload: {cfg['max_bytes']} bytes",
+    ]
+    if st.get("last_skip_reason"):
+        tooltip_lines.append(f"Last skip: {st['last_skip_reason']}")
+    if st.get("last_error"):
+        tooltip_lines.append(f"Last error: {st['last_error']}")
+
+    return {
+        "running": running,
+        "paused": paused,
+        "mode": mode,
+        "label": label,
+        "icon": icon,
+        "pid": pid,
+        "mirrored_count": int(st["mirrored_count"]),
+        "skipped_count": int(st["skipped_count"]),
+        "skip_sensitive": bool(cfg["skip_sensitive"]),
+        "max_bytes": int(cfg["max_bytes"]),
+        "last_mirrored_bytes": int(st["last_mirrored_bytes"]),
+        "last_mirrored_at": int(st["last_mirrored_at"]),
+        "last_skip_reason": str(st["last_skip_reason"]),
+        "last_error": str(st["last_error"]),
+        "service_installed": unit_exists,
+        "service_command": service_cmd,
+        "text": icon,
+        "tooltip": "\n".join(tooltip_lines),
+        "class": mode,
+    }
+
+
+def run_daemon_foreground(script_path: Path) -> int:
+    write_pid_file(os.getpid())
+    stop_requested = False
+    watcher: subprocess.Popen[bytes] | None = None
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        if watcher is not None and watcher.poll() is None:
+            watcher.terminate()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    try:
+        while not stop_requested:
+            watcher = subprocess.Popen(
+                [
+                    "wl-paste",
+                    "--watch",
+                    sys.executable,
+                    str(script_path),
+                    "_handle-event",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            exit_code = watcher.wait()
+            if stop_requested:
+                break
+            if exit_code != 0:
+                with state_lock():
+                    st = load_state()
+                    st["last_error"] = f"wl-paste exited with code {exit_code}"
+                    save_state(st)
+                time.sleep(1.0)
+    finally:
+        if watcher is not None and watcher.poll() is None:
+            watcher.terminate()
+            try:
+                watcher.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                watcher.kill()
+        current_pid = read_running_pid()
+        if current_pid == os.getpid():
+            pid_path().unlink(missing_ok=True)
+    return 0
+
+
+def cmd_start(foreground: bool, script_path: Path) -> int:
+    existing = read_running_pid()
+    if existing is not None:
+        with state_lock():
+            st = load_state()
+            if st["paused"]:
+                st["paused"] = False
+                save_state(st)
+        print(f"Primary Mirror is already running (pid {existing}).")
+        return 0
+
+    with state_lock():
+        st = load_state()
+        st["paused"] = False
+        st["last_error"] = ""
+        save_state(st)
+
+    if foreground:
+        return run_daemon_foreground(script_path)
+
+    proc = subprocess.Popen(
+        [sys.executable, str(script_path), "start", "--foreground"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if read_running_pid() == proc.pid:
+            break
+        if proc.poll() is not None:
+            print("Failed to start Primary Mirror daemon.", file=sys.stderr)
+            return 1
+        time.sleep(0.05)
+    print(f"Started Primary Mirror daemon (pid {proc.pid}).")
+    return 0
+
+
+def cmd_stop() -> int:
+    pid = read_running_pid()
+    if pid is None:
+        print("Primary Mirror is not running.")
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pid_path().unlink(missing_ok=True)
+        print("Primary Mirror is not running.")
+        return 0
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    pid_path().unlink(missing_ok=True)
+    print(f"Stopped Primary Mirror daemon (pid {pid}).")
+    return 0
+
+
+def cmd_toggle(script_path: Path) -> int:
+    pid = read_running_pid()
+    if pid is None:
+        return cmd_start(foreground=False, script_path=script_path)
+
+    with state_lock():
+        st = load_state()
+        st["paused"] = not bool(st["paused"])
+        save_state(st)
+        new_mode = "paused" if st["paused"] else "active"
+    print(f"Primary Mirror is now {new_mode}.")
+    return 0
+
+
+def cmd_pause(paused: bool) -> int:
+    with state_lock():
+        st = load_state()
+        st["paused"] = paused
+        save_state(st)
+    print("Primary Mirror paused." if paused else "Primary Mirror resumed.")
+    return 0
+
+
+def cmd_status(as_json: bool) -> int:
+    payload = build_status_payload()
+    if as_json:
+        print(json.dumps(payload))
+    else:
+        print(f"State: {payload['label']}" + (f" (pid {payload['pid']})" if payload["pid"] else ""))
+        print(f"Mirrored copies: {payload['mirrored_count']}")
+        print(f"Skipped events: {payload['skipped_count']}")
+        print(f"Skip sensitive MIME: {'on' if payload['skip_sensitive'] else 'off'}")
+        print(f"Max payload bytes: {payload['max_bytes']}")
+        if payload["last_skip_reason"]:
+            print(f"Last skip reason: {payload['last_skip_reason']}")
+        if payload["last_error"]:
+            print(f"Last error: {payload['last_error']}")
+    return 0
+
+
+def cmd_once(force: bool, as_json: bool) -> int:
+    backend = WaylandClipboardBackend()
+    with state_lock():
+        cfg = load_config()
+        st = load_state()
+        result = mirror_once(cfg, st, backend, force=force)
+        save_state(st)
+    if as_json:
+        print(json.dumps(result.to_dict()))
+    else:
+        if result.action == "mirrored":
+            print(f"Mirrored {result.bytes_mirrored} bytes to primary selection.")
+        elif result.action == "skipped":
+            print(f"Skipped ({result.reason}).")
+        else:
+            print(f"Error ({result.reason}).", file=sys.stderr)
+    return 0 if result.action != "error" else 1
+
+
+def cmd_handle_event() -> int:
+    backend = WaylandClipboardBackend()
+    with state_lock():
+        cfg = load_config()
+        st = load_state()
+        mirror_once(cfg, st, backend, force=False)
+        save_state(st)
+    return 0
+
+
+def cmd_set_skip_sensitive(value: str) -> int:
+    with state_lock():
+        cfg = load_config()
+        if value == "on":
+            cfg["skip_sensitive"] = True
+        elif value == "off":
+            cfg["skip_sensitive"] = False
+        elif value == "toggle":
+            cfg["skip_sensitive"] = not bool(cfg["skip_sensitive"])
+        else:
+            print(f"Invalid value: {value}", file=sys.stderr)
+            return 2
+        save_config(cfg)
+        enabled = cfg["skip_sensitive"]
+    print(f"Skip sensitive MIME: {'on' if enabled else 'off'}")
+    return 0
+
+
+def cmd_set_max_bytes(raw_value: int) -> int:
+    if raw_value < MIN_MAX_BYTES or raw_value > MAX_ALLOWED_BYTES:
+        print(
+            f"max_bytes must be between {MIN_MAX_BYTES} and {MAX_ALLOWED_BYTES}.",
+            file=sys.stderr,
+        )
+        return 2
+    with state_lock():
+        cfg = load_config()
+        cfg["max_bytes"] = raw_value
+        save_config(cfg)
+    print(f"Max payload bytes: {raw_value}")
+    return 0
+
+
+def render_systemd_unit(executable_path: Path) -> str:
+    return (
+        "[Unit]\n"
+        "Description=Omarchy Primary Selection Mirror Daemon\n"
+        "PartOf=graphical-session.target\n"
+        "After=graphical-session.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={executable_path} start --foreground\n"
+        "Restart=on-failure\n"
+        "RestartSec=2\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=graphical-session.target\n"
+    )
+
+
+def cmd_install_service(script_path: Path, enable: bool) -> int:
+    unit = systemd_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(render_systemd_unit(script_path.resolve()), encoding="utf-8")
+    os.chmod(unit, 0o644)
+    print(f"Wrote systemd user unit: {unit}")
+    if enable:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        subprocess.run(
+            ["systemctl", "--user", "enable", "--now", SYSTEMD_SERVICE_NAME],
+            check=False,
+        )
+    else:
+        print(f"Enable with: systemctl --user enable --now {SYSTEMD_SERVICE_NAME}")
+    return 0
+
+
+def cmd_uninstall_service() -> int:
+    unit = systemd_unit_path()
+    subprocess.run(
+        ["systemctl", "--user", "disable", "--now", SYSTEMD_SERVICE_NAME],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    unit.unlink(missing_ok=True)
+    subprocess.run(
+        ["systemctl", "--user", "daemon-reload"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    print(f"Removed systemd user unit: {unit}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Mirror Wayland clipboard text to the primary selection for middle-click paste.",
+    )
+    parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="Start the mirror daemon")
+    p_start.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Run the watcher in the foreground (for systemd)",
+    )
+
+    sub.add_parser("stop", help="Stop the mirror daemon")
+    sub.add_parser("toggle", help="Toggle active/paused state (starts daemon if stopped)")
+    sub.add_parser("pause", help="Pause mirroring while keeping daemon running")
+    sub.add_parser("resume", help="Resume mirroring")
+
+    p_status = sub.add_parser("status", help="Show current mirror status")
+    p_status.add_argument("--json", action="store_true", help="Output JSON status")
+
+    p_once = sub.add_parser("once", help="Perform a single clipboard-to-primary mirror pass")
+    p_once.add_argument("--force", action="store_true", help="Mirror even if paused")
+    p_once.add_argument("--json", action="store_true", help="Output JSON result")
+
+    p_sens = sub.add_parser("set-skip-sensitive", help="Configure sensitive MIME skipping")
+    p_sens.add_argument("value", choices=["on", "off", "toggle"])
+
+    p_max = sub.add_parser("set-max-bytes", help="Configure maximum payload size in bytes")
+    p_max.add_argument("bytes", type=int)
+
+    p_inst = sub.add_parser("install-service", help="Install optional systemd user service")
+    p_inst.add_argument(
+        "--enable",
+        action="store_true",
+        help="Run systemctl --user enable --now after writing the unit",
+    )
+
+    sub.add_parser("uninstall-service", help="Remove optional systemd user service")
+    sub.add_parser("_handle-event", help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    script_path = Path(__file__).resolve()
+
+    if args.command == "start":
+        return cmd_start(foreground=args.foreground, script_path=script_path)
+    if args.command == "stop":
+        return cmd_stop()
+    if args.command == "toggle":
+        return cmd_toggle(script_path=script_path)
+    if args.command == "pause":
+        return cmd_pause(True)
+    if args.command == "resume":
+        return cmd_pause(False)
+    if args.command == "status":
+        return cmd_status(as_json=args.json)
+    if args.command == "once":
+        return cmd_once(force=args.force, as_json=args.json)
+    if args.command == "set-skip-sensitive":
+        return cmd_set_skip_sensitive(args.value)
+    if args.command == "set-max-bytes":
+        return cmd_set_max_bytes(args.bytes)
+    if args.command == "install-service":
+        return cmd_install_service(script_path=script_path, enable=args.enable)
+    if args.command == "uninstall-service":
+        return cmd_uninstall_service()
+    if args.command == "_handle-event":
+        return cmd_handle_event()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
