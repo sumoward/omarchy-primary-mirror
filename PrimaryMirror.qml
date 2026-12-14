@@ -143,10 +143,10 @@ BarWidget {
 
     Rectangle {
       anchors.fill: parent
-      radius: Commons.Theme.radiusMedium || 10
+      radius: Commons.Style.cornerRadius || 10
       color: Commons.Color.background
       border.width: 1
-      border.color: Commons.Color.border
+      border.color: Commons.Style.normalBorderColor
 
       ColumnLayout {
         id: panelContent
@@ -161,7 +161,7 @@ BarWidget {
           Text {
             text: "Primary Mirror"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 13
             font.bold: true
             Layout.fillWidth: true
@@ -169,7 +169,7 @@ BarWidget {
 
           Rectangle {
             radius: 6
-            color: root.isActive ? Commons.Color.accent : Commons.Color.surface
+            color: root.isActive ? Commons.Color.accent : Commons.Color.popups.background
             implicitWidth: badgeText.implicitWidth + 14
             implicitHeight: 22
 
@@ -178,7 +178,7 @@ BarWidget {
               anchors.centerIn: parent
               text: root.state ? root.state.label : "Stopped"
               color: root.isActive ? Commons.Color.background : Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -188,7 +188,7 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           height: 1
-          color: Commons.Color.border
+          color: Commons.Style.normalBorderColor
           opacity: 0.6
         }
 
@@ -199,16 +199,16 @@ BarWidget {
           Text {
             text: "Mirroring"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: toggleArea.containsMouse ? Commons.Color.accent : Commons.Color.surface
+            color: toggleArea.containsMouse ? Commons.Color.accent : Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
             implicitWidth: toggleLabel.implicitWidth + 18
             implicitHeight: 26
 
@@ -217,7 +217,7 @@ BarWidget {
               anchors.centerIn: parent
               text: !root.isRunning ? "Start" : (root.isPaused ? "Resume" : "Pause")
               color: toggleArea.containsMouse ? Commons.Color.background : Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -234,9 +234,9 @@ BarWidget {
           Rectangle {
             visible: root.isRunning
             radius: 6
-            color: stopArea.containsMouse ? Commons.Color.border : Commons.Color.surface
+            color: stopArea.containsMouse ? Commons.Style.normalBorderColor : Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
             implicitWidth: stopLabel.implicitWidth + 14
             implicitHeight: 26
 
@@ -245,7 +245,7 @@ BarWidget {
               anchors.centerIn: parent
               text: "Stop"
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
             }
 
@@ -266,16 +266,16 @@ BarWidget {
           Text {
             text: "Skip sensitive MIME"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: root.skipSensitive ? Commons.Color.accent : Commons.Color.surface
+            color: root.skipSensitive ? Commons.Color.accent : Commons.Color.popups.background
             border.width: 1
-            border.color: root.skipSensitive ? Commons.Color.accent : Commons.Color.border
+            border.color: root.skipSensitive ? Commons.Color.accent : Commons.Style.normalBorderColor
             implicitWidth: sensLabel.implicitWidth + 18
             implicitHeight: 26
 
@@ -284,7 +284,7 @@ BarWidget {
               anchors.centerIn: parent
               text: root.skipSensitive ? "On" : "Off"
               color: root.skipSensitive ? Commons.Color.background : Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               font.bold: true
             }
@@ -304,7 +304,7 @@ BarWidget {
           Text {
             text: "Mirrored copies"
             color: Commons.Color.muted
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             Layout.fillWidth: true
           }
@@ -312,7 +312,7 @@ BarWidget {
           Text {
             text: String(root.mirroredCount) + "  (max " + root.maxBytesLabel + ")"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
+            font.family: Commons.Style.fontFamily
             font.pixelSize: 12
             font.bold: true
           }
@@ -321,7 +321,7 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           height: 1
-          color: Commons.Color.border
+          color: Commons.Style.normalBorderColor
           opacity: 0.6
         }
 
@@ -335,16 +335,16 @@ BarWidget {
             Text {
               text: "Systemd user service"
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
+              font.family: Commons.Style.fontFamily
               font.pixelSize: 11
               Layout.fillWidth: true
             }
 
             Rectangle {
               radius: 5
-              color: serviceArea.containsMouse ? Commons.Color.accent : Commons.Color.surface
+              color: serviceArea.containsMouse ? Commons.Color.accent : Commons.Color.popups.background
               border.width: 1
-              border.color: Commons.Color.border
+              border.color: Commons.Style.normalBorderColor
               implicitWidth: serviceBtnText.implicitWidth + 14
               implicitHeight: 22
 
@@ -353,7 +353,7 @@ BarWidget {
                 anchors.centerIn: parent
                 text: root.serviceInstalled ? "Reinstall" : "Install"
                 color: serviceArea.containsMouse ? Commons.Color.background : Commons.Color.foreground
-                font.family: Commons.Theme.fontFamily
+                font.family: Commons.Style.fontFamily
                 font.pixelSize: 10
                 font.bold: true
               }
@@ -371,9 +371,9 @@ BarWidget {
           Rectangle {
             Layout.fillWidth: true
             radius: 6
-            color: Commons.Color.surface
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
             implicitHeight: cmdText.implicitHeight + 12
 
             Text {
@@ -382,7 +382,7 @@ BarWidget {
               anchors.margins: 6
               text: root.serviceCommand + " --enable"
               color: Commons.Color.muted
-              font.family: Commons.Theme.monoFontFamily || "monospace"
+              font.family: Commons.Style.fontFamily || "monospace"
               font.pixelSize: 10
               elide: Text.ElideMiddle
             }
