@@ -41,7 +41,7 @@ class ManifestAndQmlValidationTests(unittest.TestCase):
 
         self.assertIn("import qs.Commons as Commons", content)
         self.assertIn("Commons.Color.", content)
-        self.assertIn("Commons.Theme.", content)
+        self.assertIn("Commons.Style.", content)
 
         # Ensure no unqualified Color. anywhere (Qt 6.12 shadowing hazard)
         unqualified = re.findall(r"(?<![A-Za-z0-9_.])Color\.", content)
