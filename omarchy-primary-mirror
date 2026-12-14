@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+import array
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,6 +48,7 @@ DEFAULT_SENSITIVE_MIME_HINTS = [
 ]
 
 SYSTEMD_SERVICE_NAME = "omarchy-primary-mirror.service"
+SYSTEMD_UNIT_MARKER = f"# Managed by {APP_NAME} ({PLUGIN_ID})"
 
 
 def xdg_config_home() -> Path:
@@ -104,15 +109,14 @@ def default_state() -> dict[str, Any]:
     }
 
 
-def atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
+def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+            handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
@@ -122,6 +126,10 @@ def atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> No
         except OSError:
             pass
         raise
+
+
+def atomic_write_json(path: Path, data: dict[str, Any], mode: int = 0o600) -> None:
+    atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True) + "\n", mode=mode)
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:
@@ -221,83 +229,428 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-class ClipboardBackend(Protocol):
-    def list_types(self) -> list[str]: ...
+class SelectionUnverifiableError(RuntimeError):
+    """Raised when clipboard selection metadata and payload cannot be bound."""
 
-    def read_clipboard(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]: ...
+
+class SelectionChangedError(RuntimeError):
+    """Raised when the clipboard selection changed before its bound payload was read."""
+
+
+class SelectionSnapshot(Protocol):
+    @property
+    def mime_types(self) -> list[str]: ...
+
+    def read(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]: ...
 
     def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None: ...
+
+
+class ClipboardBackend(Protocol):
+    def open_selection(self) -> AbstractContextManager[SelectionSnapshot | None]: ...
 
     def write_primary(self, payload: bytes, mime_type: str = "text/plain;charset=utf-8") -> None: ...
 
 
+def _wl_pack_string(value: str) -> bytes:
+    raw = value.encode("utf-8") + b"\x00"
+    pad = (-len(raw)) % 4
+    return struct.pack("=I", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _wl_unpack_string(buf: bytes, offset: int) -> tuple[str, int]:
+    if offset + 4 > len(buf):
+        raise SelectionUnverifiableError("Truncated Wayland string length")
+    (length,) = struct.unpack_from("=I", buf, offset)
+    offset += 4
+    if length == 0:
+        return "", offset
+    padded = (length + 3) & ~3
+    if offset + padded > len(buf):
+        raise SelectionUnverifiableError("Truncated Wayland string payload")
+    raw = buf[offset : offset + length - 1]
+    return raw.decode("utf-8", errors="replace"), offset + padded
+
+
+def _wayland_socket_path() -> Path:
+    display = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if not display:
+        raise SelectionUnverifiableError("WAYLAND_DISPLAY is not set")
+    if os.path.isabs(display):
+        return Path(display)
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not runtime_dir:
+        raise SelectionUnverifiableError("XDG_RUNTIME_DIR is not set")
+    return Path(runtime_dir) / display
+
+
+class _WaylandDataControlClient:
+    """Minimal Wayland client binding selection MIME types and receive() to one offer."""
+
+    WL_DISPLAY_ID = 1
+    WL_REGISTRY_ID = 2
+    WL_SEAT_ID = 4
+    MANAGER_ID = 5
+    DEVICE_ID = 6
+
+    def __init__(self, sock_path: Path, timeout: float = 2.0) -> None:
+        self.timeout = timeout
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.settimeout(timeout)
+        try:
+            self._sock.connect(str(sock_path))
+        except OSError as exc:
+            self._sock.close()
+            raise SelectionUnverifiableError(f"Cannot connect to Wayland display: {exc}") from exc
+
+        self._rx_buf = bytearray()
+        self._next_id = 7
+        self._globals: dict[str, tuple[int, int]] = {}
+        self._offers: dict[int, list[str]] = {}
+        self._selection_offer_id = 0
+        self._primary_offer_id = 0
+        self._saw_primary_event = False
+        self._finished = False
+        self._pending_callbacks: set[int] = set()
+        self._done_callbacks: set[int] = set()
+        self._bound_manager = False
+        self._bound_device = False
+
+    def _alloc_id(self) -> int:
+        obj_id = self._next_id
+        self._next_id += 1
+        return obj_id
+
+    def _send(self, obj_id: int, opcode: int, payload: bytes = b"", fd: int | None = None) -> None:
+        size = 8 + len(payload)
+        msg = struct.pack("=II", obj_id, (size << 16) | opcode) + payload
+        try:
+            if fd is None:
+                self._sock.sendall(msg)
+            else:
+                anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]).tobytes())]
+                sent = self._sock.sendmsg([msg], anc)
+                if sent < len(msg):
+                    self._sock.sendall(msg[sent:])
+        except OSError as exc:
+            raise SelectionUnverifiableError(f"Wayland send failed: {exc}") from exc
+
+    def _recv_into_buffer(self, deadline: float) -> bool:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SelectionUnverifiableError("Timed out waiting for Wayland compositor")
+        ready, _, _ = select.select([self._sock], [], [], remaining)
+        if not ready:
+            raise SelectionUnverifiableError("Timed out waiting for Wayland compositor")
+        try:
+            data, ancdata, _, _ = self._sock.recvmsg(4096, socket.CMSG_SPACE(16 * 4))
+        except OSError as exc:
+            raise SelectionUnverifiableError(f"Wayland read failed: {exc}") from exc
+        for cmsg_level, cmsg_type, cmsg_data in ancdata:
+            if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                fds = array.array("i")
+                fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+                for leaked_fd in fds:
+                    try:
+                        os.close(leaked_fd)
+                    except OSError:
+                        pass
+        if not data:
+            raise SelectionUnverifiableError("Wayland compositor closed connection")
+        self._rx_buf.extend(data)
+        return True
+
+    def _dispatch_buffered(self) -> int:
+        dispatched = 0
+        while len(self._rx_buf) >= 8:
+            obj_id, size_op = struct.unpack_from("=II", self._rx_buf, 0)
+            size = size_op >> 16
+            opcode = size_op & 0xFFFF
+            if size < 8 or (size % 4) != 0:
+                raise SelectionUnverifiableError("Malformed Wayland message header")
+            if len(self._rx_buf) < size:
+                break
+            payload = bytes(self._rx_buf[8:size])
+            del self._rx_buf[:size]
+            self._handle_event(obj_id, opcode, payload)
+            dispatched += 1
+        return dispatched
+
+    def _drain_pending_events(self) -> None:
+        self._dispatch_buffered()
+        while True:
+            ready, _, _ = select.select([self._sock], [], [], 0.0)
+            if not ready:
+                break
+            self._recv_into_buffer(time.monotonic() + self.timeout)
+            self._dispatch_buffered()
+
+    def _handle_event(self, obj_id: int, opcode: int, payload: bytes) -> None:
+        if obj_id == self.WL_DISPLAY_ID:
+            if opcode == 0 and len(payload) >= 12:
+                err_obj, err_code = struct.unpack_from("=II", payload, 0)
+                err_msg, _ = _wl_unpack_string(payload, 8)
+                raise SelectionUnverifiableError(
+                    f"Wayland protocol error on object {err_obj} ({err_code}): {err_msg}"
+                )
+            return
+
+        if obj_id == self.WL_REGISTRY_ID:
+            if opcode == 0 and len(payload) >= 8:
+                (name,) = struct.unpack_from("=I", payload, 0)
+                iface, off = _wl_unpack_string(payload, 4)
+                if off + 4 <= len(payload):
+                    (version,) = struct.unpack_from("=I", payload, off)
+                    if iface not in self._globals:
+                        self._globals[iface] = (name, version)
+            return
+
+        if obj_id == self.DEVICE_ID:
+            if opcode == 0 and len(payload) >= 4:
+                (offer_id,) = struct.unpack_from("=I", payload, 0)
+                self._offers[offer_id] = []
+            elif opcode == 1 and len(payload) >= 4:
+                (offer_id,) = struct.unpack_from("=I", payload, 0)
+                self._selection_offer_id = offer_id
+            elif opcode == 2:
+                self._finished = True
+            elif opcode == 3 and len(payload) >= 4:
+                (offer_id,) = struct.unpack_from("=I", payload, 0)
+                self._primary_offer_id = offer_id
+                self._saw_primary_event = True
+            return
+
+        if obj_id in self._offers:
+            if opcode == 0:
+                mime, _ = _wl_unpack_string(payload, 0)
+                if mime:
+                    self._offers[obj_id].append(mime)
+            return
+
+        if obj_id in self._pending_callbacks and opcode == 0:
+            self._pending_callbacks.discard(obj_id)
+            self._done_callbacks.add(obj_id)
+
+    def _roundtrip(self) -> None:
+        cb_id = self._alloc_id()
+        self._pending_callbacks.add(cb_id)
+        self._send(self.WL_DISPLAY_ID, 0, struct.pack("=I", cb_id))
+        deadline = time.monotonic() + self.timeout
+        while cb_id not in self._done_callbacks:
+            self._dispatch_buffered()
+            if cb_id in self._done_callbacks:
+                break
+            self._recv_into_buffer(deadline)
+        self._done_callbacks.discard(cb_id)
+
+    def acquire_selection(self) -> "_WaylandSelectionSnapshot | None":
+        self._send(self.WL_DISPLAY_ID, 1, struct.pack("=I", self.WL_REGISTRY_ID))
+        self._roundtrip()
+
+        seat = self._globals.get("wl_seat")
+        if seat is None:
+            raise SelectionUnverifiableError("Wayland compositor did not advertise wl_seat")
+
+        if "ext_data_control_manager_v1" in self._globals:
+            mgr_iface = "ext_data_control_manager_v1"
+            mgr_name, mgr_ver = self._globals[mgr_iface]
+            bind_ver = min(mgr_ver, 1)
+        elif "zwlr_data_control_manager_v1" in self._globals:
+            mgr_iface = "zwlr_data_control_manager_v1"
+            mgr_name, mgr_ver = self._globals[mgr_iface]
+            bind_ver = min(mgr_ver, 2)
+        else:
+            raise SelectionUnverifiableError(
+                "Wayland compositor does not advertise ext_data_control_manager_v1 or zwlr_data_control_manager_v1"
+            )
+
+        seat_name, seat_ver = seat
+        self._send(
+            self.WL_REGISTRY_ID,
+            0,
+            struct.pack("=I", seat_name)
+            + _wl_pack_string("wl_seat")
+            + struct.pack("=II", min(seat_ver, 1), self.WL_SEAT_ID),
+        )
+        self._send(
+            self.WL_REGISTRY_ID,
+            0,
+            struct.pack("=I", mgr_name)
+            + _wl_pack_string(mgr_iface)
+            + struct.pack("=II", bind_ver, self.MANAGER_ID),
+        )
+        self._bound_manager = True
+
+        self._send(self.MANAGER_ID, 1, struct.pack("=II", self.DEVICE_ID, self.WL_SEAT_ID))
+        self._bound_device = True
+        self._roundtrip()
+
+        if self._finished:
+            raise SelectionUnverifiableError("Wayland data-control device finished")
+        if self._selection_offer_id == 0:
+            return None
+        if self._selection_offer_id not in self._offers:
+            raise SelectionUnverifiableError("Wayland selection offer metadata missing")
+
+        return _WaylandSelectionSnapshot(
+            client=self,
+            offer_id=self._selection_offer_id,
+            mime_types=list(self._offers[self._selection_offer_id]),
+        )
+
+    def receive_offer(
+        self,
+        offer_id: int,
+        mime_type: str,
+        max_bytes: int,
+        *,
+        require_current_selection: bool,
+    ) -> tuple[bytes, bool]:
+        self._drain_pending_events()
+        if self._finished:
+            raise SelectionUnverifiableError("Wayland data-control device finished")
+        if require_current_selection and self._selection_offer_id != offer_id:
+            raise SelectionChangedError("Clipboard selection changed before read")
+
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_blocking(r_fd, False)
+            try:
+                self._send(offer_id, 0, _wl_pack_string(mime_type), fd=w_fd)
+            finally:
+                os.close(w_fd)
+                w_fd = -1
+
+            sync_cb = self._alloc_id()
+            self._pending_callbacks.add(sync_cb)
+            self._send(self.WL_DISPLAY_ID, 0, struct.pack("=I", sync_cb))
+
+            chunks: list[bytes] = []
+            total = 0
+            limit = max_bytes + 1
+            truncated = False
+            deadline = time.monotonic() + self.timeout
+
+            while total < limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SelectionUnverifiableError("Timed out reading Wayland selection offer")
+                ready, _, _ = select.select([r_fd, self._sock], [], [], remaining)
+                if not ready:
+                    raise SelectionUnverifiableError("Timed out reading Wayland selection offer")
+                if self._sock in ready:
+                    self._recv_into_buffer(deadline)
+                    self._dispatch_buffered()
+                    if self._finished:
+                        raise SelectionUnverifiableError("Wayland data-control device finished")
+                if r_fd in ready:
+                    try:
+                        chunk = os.read(r_fd, min(8192, limit - total))
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+
+            if total > max_bytes:
+                truncated = True
+
+            self._drain_pending_events()
+            if require_current_selection and self._selection_offer_id != offer_id:
+                raise SelectionChangedError("Clipboard selection changed during read")
+
+            return b"".join(chunks), truncated
+        finally:
+            if w_fd >= 0:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+
+    def read_primary_offer(self, mime_type: str, max_bytes: int) -> bytes | None:
+        if self._primary_offer_id == 0 or self._primary_offer_id not in self._offers:
+            return None
+        offered = self._offers[self._primary_offer_id]
+        chosen = select_allowed_mime(offered, [mime_type, *DEFAULT_ALLOWED_MIME_TYPES])
+        if chosen is None:
+            return None
+        try:
+            data, truncated = self.receive_offer(
+                self._primary_offer_id,
+                chosen,
+                max_bytes,
+                require_current_selection=False,
+            )
+        except (SelectionUnverifiableError, SelectionChangedError, OSError):
+            return None
+        if truncated:
+            return None
+        return data
+
+    def close(self) -> None:
+        try:
+            for offer_id in list(self._offers):
+                try:
+                    self._send(offer_id, 1)
+                except SelectionUnverifiableError:
+                    break
+            if self._bound_device:
+                try:
+                    self._send(self.DEVICE_ID, 1)
+                except SelectionUnverifiableError:
+                    pass
+            if self._bound_manager:
+                try:
+                    self._send(self.MANAGER_ID, 2)
+                except SelectionUnverifiableError:
+                    pass
+        finally:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+
+class _WaylandSelectionSnapshot:
+    def __init__(self, client: _WaylandDataControlClient, offer_id: int, mime_types: list[str]) -> None:
+        self._client = client
+        self._offer_id = offer_id
+        self._mime_types = mime_types
+
+    @property
+    def mime_types(self) -> list[str]:
+        return list(self._mime_types)
+
+    def read(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]:
+        return self._client.receive_offer(
+            self._offer_id,
+            mime_type,
+            max_bytes,
+            require_current_selection=True,
+        )
+
+    def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None:
+        return self._client.read_primary_offer(mime_type, max_bytes)
+
+
 class WaylandClipboardBackend:
-    """Real Wayland clipboard backend using wl-paste and wl-copy with argv lists."""
+    """Wayland clipboard backend binding MIME inspection and read to one data-control offer."""
 
     def __init__(self, timeout: float = 2.0) -> None:
         self.timeout = timeout
 
-    def list_types(self) -> list[str]:
-        proc = subprocess.run(
-            ["wl-paste", "--list-types"],
-            capture_output=True,
-            text=True,
-            timeout=self.timeout,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return []
-        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-
-    def _read_bounded(self, argv: list[str], max_bytes: int) -> tuple[bytes, bool, int]:
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        assert proc.stdout is not None
-        chunks: list[bytes] = []
-        total = 0
-        limit = max_bytes + 1
-        truncated = False
+    @contextmanager
+    def open_selection(self) -> Iterator[SelectionSnapshot | None]:
+        client = _WaylandDataControlClient(_wayland_socket_path(), timeout=self.timeout)
         try:
-            while total < limit:
-                chunk = proc.stdout.read(min(8192, limit - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-            if total > max_bytes:
-                truncated = True
-                proc.terminate()
-            try:
-                proc.wait(timeout=self.timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=self.timeout)
+            yield client.acquire_selection()
         finally:
-            proc.stdout.close()
-        return b"".join(chunks), truncated, proc.returncode
-
-    def read_clipboard(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]:
-        data, truncated, code = self._read_bounded(
-            ["wl-paste", "--no-newline", "--type", mime_type],
-            max_bytes,
-        )
-        if truncated:
-            return data, True
-        if code != 0:
-            return b"", False
-        return data, False
-
-    def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None:
-        data, truncated, code = self._read_bounded(
-            ["wl-paste", "--primary", "--no-newline", "--type", mime_type],
-            max_bytes,
-        )
-        if truncated or code != 0:
-            return None
-        return data
+            client.close()
 
     def write_primary(self, payload: bytes, mime_type: str = "text/plain;charset=utf-8") -> None:
         proc = subprocess.run(
@@ -341,76 +694,88 @@ def mirror_once(
         st["last_skip_reason"] = "paused"
         return MirrorResult(action="skipped", reason="paused")
 
-    try:
-        mime_types = backend.list_types()
-    except Exception as exc:
-        st["last_error"] = str(exc)
-        return MirrorResult(action="error", reason=f"list_types_failed: {exc}")
-
-    if not mime_types:
-        st["last_skip_reason"] = "empty"
-        return MirrorResult(action="skipped", reason="empty")
-
-    if cfg.get("skip_sensitive", True) and is_sensitive_mime_list(
-        mime_types, cfg.get("sensitive_mime_hints", DEFAULT_SENSITIVE_MIME_HINTS)
-    ):
-        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-        st["last_skip_reason"] = "sensitive_mime"
-        st["last_error"] = ""
-        return MirrorResult(action="skipped", reason="sensitive_mime")
-
-    chosen_mime = select_allowed_mime(
-        mime_types, cfg.get("allowed_mime_types", DEFAULT_ALLOWED_MIME_TYPES)
-    )
-    if chosen_mime is None:
-        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-        st["last_skip_reason"] = "unsupported_mime"
-        st["last_error"] = ""
-        return MirrorResult(action="skipped", reason="unsupported_mime")
-
     max_bytes = int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))
     try:
-        payload, truncated = backend.read_clipboard(chosen_mime, max_bytes)
+        with backend.open_selection() as selection:
+            if selection is None:
+                st["last_skip_reason"] = "empty"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="empty")
+
+            mime_types = selection.mime_types
+            if not mime_types:
+                st["last_skip_reason"] = "empty"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="empty")
+
+            if cfg.get("skip_sensitive", True) and is_sensitive_mime_list(
+                mime_types, cfg.get("sensitive_mime_hints", DEFAULT_SENSITIVE_MIME_HINTS)
+            ):
+                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+                st["last_skip_reason"] = "sensitive_mime"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="sensitive_mime")
+
+            chosen_mime = select_allowed_mime(
+                mime_types, cfg.get("allowed_mime_types", DEFAULT_ALLOWED_MIME_TYPES)
+            )
+            if chosen_mime is None:
+                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+                st["last_skip_reason"] = "unsupported_mime"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="unsupported_mime")
+
+            payload, truncated = selection.read(chosen_mime, max_bytes)
+
+            if truncated or len(payload) > max_bytes:
+                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+                st["last_skip_reason"] = "oversized"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="oversized")
+
+            if not payload:
+                st["last_skip_reason"] = "empty"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="empty")
+
+            try:
+                payload.decode("utf-8")
+            except UnicodeDecodeError:
+                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+                st["last_skip_reason"] = "invalid_utf8"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="invalid_utf8")
+
+            digest = sha256_hex(payload)
+
+            if digest == st.get("last_mirrored_hash", ""):
+                st["last_skip_reason"] = "duplicate"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="duplicate", digest=digest)
+
+            try:
+                current_primary = selection.read_primary("text/plain;charset=utf-8", max_bytes)
+            except Exception:
+                current_primary = None
+
+            if current_primary is not None and sha256_hex(current_primary) == digest:
+                st["last_mirrored_hash"] = digest
+                st["last_skip_reason"] = "already_in_primary"
+                st["last_error"] = ""
+                return MirrorResult(action="skipped", reason="already_in_primary", digest=digest)
+    except SelectionChangedError:
+        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+        st["last_skip_reason"] = "selection_changed"
+        st["last_error"] = ""
+        return MirrorResult(action="skipped", reason="selection_changed")
+    except SelectionUnverifiableError as exc:
+        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+        st["last_skip_reason"] = "unverifiable_selection"
+        st["last_error"] = str(exc)
+        return MirrorResult(action="skipped", reason="unverifiable_selection")
     except Exception as exc:
         st["last_error"] = str(exc)
         return MirrorResult(action="error", reason=f"read_clipboard_failed: {exc}")
-
-    if truncated or len(payload) > max_bytes:
-        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-        st["last_skip_reason"] = "oversized"
-        st["last_error"] = ""
-        return MirrorResult(action="skipped", reason="oversized")
-
-    if not payload:
-        st["last_skip_reason"] = "empty"
-        st["last_error"] = ""
-        return MirrorResult(action="skipped", reason="empty")
-
-    try:
-        payload.decode("utf-8")
-    except UnicodeDecodeError:
-        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-        st["last_skip_reason"] = "invalid_utf8"
-        st["last_error"] = ""
-        return MirrorResult(action="skipped", reason="invalid_utf8")
-
-    digest = sha256_hex(payload)
-
-    if digest == st.get("last_mirrored_hash", ""):
-        st["last_skip_reason"] = "duplicate"
-        st["last_error"] = ""
-        return MirrorResult(action="skipped", reason="duplicate", digest=digest)
-
-    try:
-        current_primary = backend.read_primary("text/plain;charset=utf-8", max_bytes)
-    except Exception:
-        current_primary = None
-
-    if current_primary is not None and sha256_hex(current_primary) == digest:
-        st["last_mirrored_hash"] = digest
-        st["last_skip_reason"] = "already_in_primary"
-        st["last_error"] = ""
-        return MirrorResult(action="skipped", reason="already_in_primary", digest=digest)
 
     try:
         backend.write_primary(payload, "text/plain;charset=utf-8")
@@ -432,43 +797,187 @@ def mirror_once(
     )
 
 
-def read_running_pid(path: Path | None = None) -> int | None:
+@dataclass(frozen=True)
+class DaemonRecord:
+    pid: int
+    starttime: int
+    script: str
+
+
+def _read_proc_stat_info(pid: int) -> tuple[str, int] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return fields[0], int(fields[19])
+    except ValueError:
+        return None
+
+
+def _read_proc_cmdline(pid: int) -> list[str] | None:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return [part.decode("utf-8", errors="replace") for part in raw.rstrip(b"\x00").split(b"\x00")]
+
+
+def _pidfd_matches_pid(pidfd: int, expected_pid: int) -> bool:
+    try:
+        raw = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in raw.splitlines():
+        if line.startswith("Pid:"):
+            try:
+                return int(line.split(":", 1)[1].strip()) == expected_pid
+            except ValueError:
+                return False
+    return False
+
+
+def _cmdline_matches_daemon(cmdline: list[str], expected_script: str) -> bool:
+    if "start" not in cmdline or "--foreground" not in cmdline:
+        return False
+    expected_path = Path(expected_script)
+    try:
+        expected_resolved = expected_path.resolve()
+    except OSError:
+        expected_resolved = expected_path
+    for arg in cmdline:
+        if not arg:
+            continue
+        try:
+            if Path(arg).resolve() == expected_resolved:
+                return True
+        except OSError:
+            pass
+        try:
+            if os.path.samefile(arg, expected_script):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def read_pid_record(path: Path | None = None) -> DaemonRecord | None:
     target = path or pid_path()
-    if not target.exists():
+    if target.is_symlink() or not target.is_file():
         return None
     try:
-        raw = target.read_text(encoding="utf-8").strip()
-        pid = int(raw)
-    except (OSError, ValueError):
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
         return None
-    if pid <= 0:
+    if not isinstance(raw, dict):
         return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    pid = raw.get("pid")
+    starttime = raw.get("starttime")
+    script = raw.get("script")
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or not isinstance(starttime, int)
+        or isinstance(starttime, bool)
+        or starttime < 0
+        or not isinstance(script, str)
+        or not script.strip()
+    ):
+        return None
+    return DaemonRecord(pid=pid, starttime=starttime, script=script)
+
+
+def _unlink_pid_if_matches(record: DaemonRecord, path: Path | None = None) -> None:
+    target = path or pid_path()
+    if read_pid_record(target) == record:
         try:
             target.unlink(missing_ok=True)
         except OSError:
             pass
-        return None
-    except PermissionError:
-        return pid
-    return pid
 
 
-def write_pid_file(pid: int, path: Path | None = None) -> None:
+def open_verified_daemon_pidfd(
+    path: Path | None = None,
+    *,
+    cleanup_stale: bool = True,
+) -> tuple[int, DaemonRecord] | None:
     target = path or pid_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
+    record = read_pid_record(target)
+    if record is None:
+        return None
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("pidfd process handles are required to verify daemon identity")
+
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(f"{pid}\n")
-        os.replace(tmp_path, target)
+        pidfd = os.pidfd_open(record.pid, 0)
+    except (ProcessLookupError, PermissionError):
+        if cleanup_stale:
+            _unlink_pid_if_matches(record, target)
+        return None
+
+    try:
+        stat_info = _read_proc_stat_info(record.pid)
+        cmdline = _read_proc_cmdline(record.pid)
+        if (
+            stat_info is None
+            or stat_info[0] == "Z"
+            or stat_info[1] != record.starttime
+            or cmdline is None
+            or not _cmdline_matches_daemon(cmdline, record.script)
+            or not _pidfd_matches_pid(pidfd, record.pid)
+        ):
+            os.close(pidfd)
+            if cleanup_stale:
+                _unlink_pid_if_matches(record, target)
+            return None
+        return pidfd, record
     except Exception:
-        tmp_path.unlink(missing_ok=True)
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
         raise
+
+
+def read_running_pid(path: Path | None = None) -> int | None:
+    verified = open_verified_daemon_pidfd(path)
+    if verified is None:
+        return None
+    pidfd, record = verified
+    try:
+        return record.pid
+    finally:
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
+
+
+def write_pid_file(
+    pid: int,
+    script_path: Path | None = None,
+    path: Path | None = None,
+) -> DaemonRecord:
+    stat_info = _read_proc_stat_info(pid)
+    if stat_info is None:
+        raise RuntimeError(f"Cannot read process start time for pid {pid}")
+    resolved_script = str((script_path or Path(__file__)).resolve())
+    record = DaemonRecord(pid=pid, starttime=stat_info[1], script=resolved_script)
+    atomic_write_json(
+        path or pid_path(),
+        {"pid": record.pid, "starttime": record.starttime, "script": record.script},
+        mode=0o600,
+    )
+    return record
 
 
 def build_status_payload() -> dict[str, Any]:
@@ -491,7 +1000,7 @@ def build_status_payload() -> dict[str, Any]:
         label = "Active"
         icon = "󰅌"
 
-    unit_exists = systemd_unit_path().exists()
+    unit_exists = is_managed_systemd_unit(systemd_unit_path())
     service_cmd = f"{APP_NAME} install-service"
     tooltip_lines = [
         f"Primary Mirror: {label}",
@@ -528,7 +1037,7 @@ def build_status_payload() -> dict[str, Any]:
 
 
 def run_daemon_foreground(script_path: Path) -> int:
-    write_pid_file(os.getpid())
+    my_record = write_pid_file(os.getpid(), script_path=script_path)
     stop_requested = False
     watcher: subprocess.Popen[bytes] | None = None
 
@@ -571,9 +1080,7 @@ def run_daemon_foreground(script_path: Path) -> int:
                 watcher.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 watcher.kill()
-        current_pid = read_running_pid()
-        if current_pid == os.getpid():
-            pid_path().unlink(missing_ok=True)
+        _unlink_pid_if_matches(my_record)
     return 0
 
 
@@ -617,32 +1124,35 @@ def cmd_start(foreground: bool, script_path: Path) -> int:
 
 
 def cmd_stop() -> int:
-    pid = read_running_pid()
-    if pid is None:
+    verified = open_verified_daemon_pidfd()
+    if verified is None:
         print("Primary Mirror is not running.")
         return 0
+    pidfd, record = verified
     try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pid_path().unlink(missing_ok=True)
-        print("Primary Mirror is not running.")
-        return 0
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+        except ProcessLookupError:
+            _unlink_pid_if_matches(record)
+            print("Primary Mirror is not running.")
+            return 0
 
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
+        ready, _, _ = select.select([pidfd], [], [], 3.0)
+        if not ready:
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            else:
+                select.select([pidfd], [], [], 1.0)
+    finally:
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
+            os.close(pidfd)
+        except OSError:
             pass
 
-    pid_path().unlink(missing_ok=True)
-    print(f"Stopped Primary Mirror daemon (pid {pid}).")
+    _unlink_pid_if_matches(record)
+    print(f"Stopped Primary Mirror daemon (pid {record.pid}).")
     return 0
 
 
@@ -748,8 +1258,18 @@ def cmd_set_max_bytes(raw_value: int) -> int:
     return 0
 
 
+def _quote_systemd_exec(path: Path) -> str:
+    raw = str(path)
+    if any(ch.isspace() or ch in {'"', "'", "\\"} for ch in raw):
+        escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return raw
+
+
 def render_systemd_unit(executable_path: Path) -> str:
+    exec_token = _quote_systemd_exec(executable_path)
     return (
+        f"{SYSTEMD_UNIT_MARKER}\n"
         "[Unit]\n"
         "Description=Omarchy Primary Selection Mirror Daemon\n"
         "PartOf=graphical-session.target\n"
@@ -757,7 +1277,7 @@ def render_systemd_unit(executable_path: Path) -> str:
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={executable_path} start --foreground\n"
+        f"ExecStart={exec_token} start --foreground\n"
         "Restart=on-failure\n"
         "RestartSec=2\n"
         "\n"
@@ -766,18 +1286,50 @@ def render_systemd_unit(executable_path: Path) -> str:
     )
 
 
-def cmd_install_service(script_path: Path, enable: bool) -> int:
-    unit = systemd_unit_path()
-    unit.parent.mkdir(parents=True, exist_ok=True)
-    unit.write_text(render_systemd_unit(script_path.resolve()), encoding="utf-8")
-    os.chmod(unit, 0o644)
-    print(f"Wrote systemd user unit: {unit}")
-    if enable:
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        subprocess.run(
-            ["systemctl", "--user", "enable", "--now", SYSTEMD_SERVICE_NAME],
+def is_managed_systemd_unit(unit: Path) -> bool:
+    if unit.is_symlink() or not unit.is_file():
+        return False
+    try:
+        content = unit.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    lines = content.splitlines()
+    return bool(lines) and lines[0].strip() == SYSTEMD_UNIT_MARKER
+
+
+def _run_systemctl(args: list[str]) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", *args],
+            capture_output=True,
+            text=True,
             check=False,
         )
+    except OSError as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exited with code {proc.returncode}"
+        return False, detail
+    return True, ""
+
+
+def cmd_install_service(script_path: Path, enable: bool) -> int:
+    unit = systemd_unit_path()
+    if unit.is_symlink() or unit.exists():
+        if not is_managed_systemd_unit(unit):
+            print(f"Refusing to overwrite existing unmanaged systemd unit: {unit}", file=sys.stderr)
+            return 1
+    atomic_write_text(unit, render_systemd_unit(script_path.resolve()), mode=0o644)
+    print(f"Wrote systemd user unit: {unit}")
+    if enable:
+        ok, detail = _run_systemctl(["daemon-reload"])
+        if not ok:
+            print(f"Failed to reload systemd user units: {detail}", file=sys.stderr)
+            return 1
+        ok, detail = _run_systemctl(["enable", "--now", SYSTEMD_SERVICE_NAME])
+        if not ok:
+            print(f"Failed to enable {SYSTEMD_SERVICE_NAME}: {detail}", file=sys.stderr)
+            return 1
     else:
         print(f"Enable with: systemctl --user enable --now {SYSTEMD_SERVICE_NAME}")
     return 0
@@ -785,19 +1337,26 @@ def cmd_install_service(script_path: Path, enable: bool) -> int:
 
 def cmd_uninstall_service() -> int:
     unit = systemd_unit_path()
-    subprocess.run(
-        ["systemctl", "--user", "disable", "--now", SYSTEMD_SERVICE_NAME],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    if not unit.exists() and not unit.is_symlink():
+        print(f"Systemd user unit is not installed: {unit}")
+        return 0
+    if not is_managed_systemd_unit(unit):
+        print(f"Refusing to remove existing unmanaged systemd unit: {unit}", file=sys.stderr)
+        return 1
+    errors: list[str] = []
+    ok, detail = _run_systemctl(["disable", "--now", SYSTEMD_SERVICE_NAME])
+    if not ok:
+        errors.append(f"disable --now failed: {detail}")
     unit.unlink(missing_ok=True)
-    subprocess.run(
-        ["systemctl", "--user", "daemon-reload"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+    ok, detail = _run_systemctl(["daemon-reload"])
+    if not ok:
+        errors.append(f"daemon-reload failed: {detail}")
+    if errors:
+        print(
+            f"Removed systemd user unit {unit}, but systemctl reported errors: {'; '.join(errors)}",
+            file=sys.stderr,
+        )
+        return 1
     print(f"Removed systemd user unit: {unit}")
     return 0
 
