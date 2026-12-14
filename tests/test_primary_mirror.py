@@ -1003,7 +1003,8 @@ class CliIntegrationTests(unittest.TestCase):
             self.assertTrue(st_after_read["paused"])
             self.assertEqual(st_after_read["last_skip_reason"], "paused")
 
-            # Case 2: Pause during primary write must not block and must not be clobbered on write completion.
+            # Case 2: Pause coordinates with the final primary write so no pending
+            # write can publish after Pause reports success.
             self.run_cli("resume")
             write_backend = BlockingBackend(b"in flight write", block_write=True)
             results2: list[mirror.MirrorResult] = []
@@ -1013,24 +1014,35 @@ class CliIntegrationTests(unittest.TestCase):
             worker2.start()
             self.assertTrue(write_started.wait(timeout=2.0), "primary write did not start")
 
-            pause_res2 = subprocess.run(
+            pause_proc = subprocess.Popen(
                 [sys.executable, str(SCRIPT_PATH), "pause"],
                 env=self.env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=2.0,
-                check=True,
             )
-            self.assertIn("paused", pause_res2.stdout.lower())
-            self.assertTrue(worker2.is_alive(), "pause should complete while primary write is still blocked")
+            time.sleep(0.15)
+            self.assertIsNone(
+                pause_proc.poll(),
+                "pause must wait for an in-flight primary write before reporting success",
+            )
 
             allow_write_finish.set()
+            pause_stdout, pause_stderr = pause_proc.communicate(timeout=2.0)
+            self.assertEqual(pause_proc.returncode, 0, msg=pause_stderr)
+            self.assertIn("paused", pause_stdout.lower())
+            self.assertEqual(
+                len(write_backend.writes),
+                1,
+                "in-flight primary write must have completed before Pause returned",
+            )
+
             worker2.join(timeout=2.0)
             self.assertFalse(worker2.is_alive())
             self.assertEqual(len(results2), 1)
             self.assertEqual(results2[0].action, "mirrored")
             st_after_write = mirror.load_state()
-            self.assertTrue(st_after_write["paused"], "paused flag must survive concurrent write completion")
+            self.assertTrue(st_after_write["paused"], "paused flag must survive coordinated write completion")
             self.assertEqual(st_after_write["mirrored_count"], 1)
         finally:
             allow_read_finish.set()
