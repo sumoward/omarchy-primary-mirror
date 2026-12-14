@@ -1007,6 +1007,65 @@ class CliIntegrationTests(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_mirror_cycles_serialize_and_recheck_sensitive_setting_before_publish(self) -> None:
+        import contextlib
+
+        # Disable skip_sensitive initially so the read proceeds, then enable it mid-read.
+        self.assertEqual(self.run_cli("set-skip-sensitive", "off").returncode, 0)
+        entered_read = threading.Event()
+        release_read = threading.Event()
+        published: list[bytes] = []
+
+        class SensitiveSelection:
+            mime_types = ["x-kde-passwordManagerHint", "text/plain;charset=utf-8"]
+
+            def read(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]:
+                entered_read.set()
+                release_read.wait(timeout=5.0)
+                return (b"top-secret-password", False)
+
+            def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None:
+                return None
+
+        class GatedBackend:
+            @contextlib.contextmanager
+            def open_selection(self):
+                yield SensitiveSelection()
+
+            def write_primary(self, payload: bytes, mime_type: str = "text/plain;charset=utf-8") -> None:
+                published.append(payload)
+
+        results: list[mirror.MirrorResult] = []
+        old_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+        os.environ["XDG_CONFIG_HOME"] = str(self.config_home)
+        os.environ["XDG_STATE_HOME"] = str(self.state_home)
+        try:
+            t1 = threading.Thread(
+                target=lambda: results.append(
+                    mirror.run_mirror_transaction(GatedBackend(), force=False)
+                ),
+                daemon=True,
+            )
+            t1.start()
+            self.assertTrue(entered_read.wait(timeout=2.0))
+
+            # Enable skip_sensitive while t1 is mid-read; publication must be skipped.
+            self.assertEqual(self.run_cli("set-skip-sensitive", "on").returncode, 0)
+            release_read.set()
+            t1.join(timeout=3.0)
+            self.assertFalse(t1.is_alive())
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].action, "skipped")
+            self.assertEqual(results[0].reason, "sensitive_mime")
+            self.assertEqual(published, [])
+        finally:
+            release_read.set()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
