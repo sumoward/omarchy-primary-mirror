@@ -800,7 +800,7 @@ def mirror_once(
 @dataclass(frozen=True)
 class DaemonRecord:
     pid: int
-    starttime: int
+    starttime: int | None
     script: str
 
 
@@ -891,8 +891,23 @@ def read_pid_record(path: Path | None = None) -> DaemonRecord | None:
     if target.is_symlink() or not target.is_file():
         return None
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        text = target.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    if text.isdigit():
+        legacy_pid = int(text)
+        if legacy_pid > 0:
+            return DaemonRecord(
+                pid=legacy_pid,
+                starttime=None,
+                script=str(Path(__file__).resolve()),
+            )
+        return None
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError:
         return None
     if not isinstance(raw, dict):
         return None
@@ -947,7 +962,7 @@ def open_verified_daemon_pidfd(
         if (
             stat_info is None
             or stat_info[0] == "Z"
-            or stat_info[1] != record.starttime
+            or (record.starttime is not None and stat_info[1] != record.starttime)
             or cmdline is None
             or not _cmdline_matches_daemon(cmdline, record.script, pid=record.pid)
             or not _pidfd_matches_pid(pidfd, record.pid)

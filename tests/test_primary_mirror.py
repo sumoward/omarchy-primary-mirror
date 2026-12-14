@@ -758,6 +758,23 @@ class CliIntegrationTests(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=5)
 
+    def test_legacy_integer_pid_file_verifies_and_stops_real_daemon(self) -> None:
+        self.run_cli("start")
+        pid_file = self.state_home / "omarchy" / "primary-mirror" / "daemon.pid"
+        pid = json.loads(pid_file.read_text(encoding="utf-8"))["pid"]
+
+        # Simulate pre-upgrade v1.0.0 bare integer PID file
+        pid_file.write_text(f"{pid}\n", encoding="utf-8")
+
+        st = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertTrue(st["running"])
+        self.assertEqual(st["pid"], pid)
+
+        self.run_cli("stop")
+        st_after = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertFalse(st_after["running"])
+        self.assertFalse(pid_file.exists())
+
     def test_stop_does_not_signal_unrelated_or_reused_pid(self) -> None:
         decoy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
