@@ -700,6 +700,7 @@ class MirrorResult:
 class _MirrorCandidate:
     payload: bytes
     digest: str
+    mime_types: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -864,7 +865,11 @@ def _read_clipboard_candidate(
             _StateUpdate(last_error=str(exc)),
         )
 
-    return _MirrorCandidate(payload=payload, digest=digest), None, _StateUpdate()
+    return (
+        _MirrorCandidate(payload=payload, digest=digest, mime_types=tuple(mime_types)),
+        None,
+        _StateUpdate(),
+    )
 
 
 def mirror_once(
@@ -948,11 +953,37 @@ def run_mirror_pass(
             return early_result
 
         with state_lock():
+            cfg = load_config()
             st = load_state()
             if st.get("paused", False) and not force:
                 _apply_state_update(st, _StateUpdate(last_skip_reason="paused"))
                 save_state(st)
                 return MirrorResult(action="skipped", reason="paused")
+            if cfg.get("skip_sensitive", True) and is_sensitive_mime_list(
+                list(candidate.mime_types),
+                cfg.get("sensitive_mime_hints", DEFAULT_SENSITIVE_MIME_HINTS),
+            ):
+                _apply_state_update(
+                    st,
+                    _StateUpdate(
+                        increment_skipped=True,
+                        last_skip_reason="sensitive_mime",
+                        last_error="",
+                    ),
+                )
+                save_state(st)
+                return MirrorResult(action="skipped", reason="sensitive_mime")
+            if len(candidate.payload) > int(cfg.get("max_bytes", DEFAULT_MAX_BYTES)):
+                _apply_state_update(
+                    st,
+                    _StateUpdate(
+                        increment_skipped=True,
+                        last_skip_reason="oversized",
+                        last_error="",
+                    ),
+                )
+                save_state(st)
+                return MirrorResult(action="skipped", reason="oversized")
             if candidate.digest == st.get("last_mirrored_hash", ""):
                 _apply_state_update(
                     st,
