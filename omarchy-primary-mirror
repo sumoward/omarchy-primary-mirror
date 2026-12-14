@@ -103,6 +103,7 @@ def default_config() -> dict[str, Any]:
 def default_state() -> dict[str, Any]:
     return {
         "paused": False,
+        "pause_generation": 0,
         "mirrored_count": 0,
         "skipped_count": 0,
         "last_mirrored_hash": "",
@@ -111,6 +112,11 @@ def default_state() -> dict[str, Any]:
         "last_skip_reason": "",
         "last_error": "",
     }
+
+
+def _set_paused_state(st: dict[str, Any], paused: bool) -> None:
+    st["paused"] = paused
+    st["pause_generation"] = int(st.get("pause_generation", 0)) + 1
 
 
 def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
@@ -937,6 +943,7 @@ def run_mirror_pass(
                 _apply_state_update(st, _StateUpdate(last_skip_reason="paused"))
                 save_state(st)
                 return MirrorResult(action="skipped", reason="paused")
+            snapshot_pause_generation = int(st.get("pause_generation", 0))
             last_mirrored_hash = str(st.get("last_mirrored_hash", ""))
 
         candidate, early_result, early_update = _read_clipboard_candidate(
@@ -955,7 +962,10 @@ def run_mirror_pass(
         with state_lock():
             cfg = load_config()
             st = load_state()
-            if st.get("paused", False) and not force:
+            if not force and (
+                st.get("paused", False)
+                or int(st.get("pause_generation", 0)) != snapshot_pause_generation
+            ):
                 _apply_state_update(st, _StateUpdate(last_skip_reason="paused"))
                 save_state(st)
                 return MirrorResult(action="skipped", reason="paused")
@@ -1352,14 +1362,14 @@ def cmd_start(foreground: bool, script_path: Path) -> int:
         with state_lock():
             st = load_state()
             if st["paused"]:
-                st["paused"] = False
+                _set_paused_state(st, False)
                 save_state(st)
         print(f"Primary Mirror is already running (pid {existing}).")
         return 0
 
     with state_lock():
         st = load_state()
-        st["paused"] = False
+        _set_paused_state(st, False)
         st["last_error"] = ""
         save_state(st)
 
@@ -1425,7 +1435,7 @@ def cmd_toggle(script_path: Path) -> int:
 
     with state_lock():
         st = load_state()
-        st["paused"] = not bool(st["paused"])
+        _set_paused_state(st, not bool(st["paused"]))
         save_state(st)
         new_mode = "paused" if st["paused"] else "active"
     print(f"Primary Mirror is now {new_mode}.")
@@ -1435,7 +1445,7 @@ def cmd_toggle(script_path: Path) -> int:
 def cmd_pause(paused: bool) -> int:
     with state_lock():
         st = load_state()
-        st["paused"] = paused
+        _set_paused_state(st, paused)
         save_state(st)
     print("Primary Mirror paused." if paused else "Primary Mirror resumed.")
     return 0
