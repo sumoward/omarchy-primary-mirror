@@ -1316,6 +1316,38 @@ def render_systemd_unit(executable_path: Path) -> str:
     )
 
 
+_LEGACY_UNIT_PREFIX = [
+    "[Unit]",
+    "Description=Omarchy Primary Selection Mirror Daemon",
+    "PartOf=graphical-session.target",
+    "After=graphical-session.target",
+    "",
+    "[Service]",
+    "Type=simple",
+]
+_LEGACY_UNIT_SUFFIX = [
+    "Restart=on-failure",
+    "RestartSec=2",
+    "",
+    "[Install]",
+    "WantedBy=graphical-session.target",
+]
+
+
+def _is_legacy_managed_unit_lines(lines: list[str]) -> bool:
+    if len(lines) != len(_LEGACY_UNIT_PREFIX) + 1 + len(_LEGACY_UNIT_SUFFIX):
+        return False
+    if lines[: len(_LEGACY_UNIT_PREFIX)] != _LEGACY_UNIT_PREFIX:
+        return False
+    if lines[len(_LEGACY_UNIT_PREFIX) + 1 :] != _LEGACY_UNIT_SUFFIX:
+        return False
+    exec_line = lines[len(_LEGACY_UNIT_PREFIX)]
+    return exec_line.startswith("ExecStart=") and (
+        exec_line.endswith(f"/{APP_NAME} start --foreground")
+        or exec_line.endswith(f'/{APP_NAME}" start --foreground')
+    )
+
+
 def is_managed_systemd_unit(unit: Path) -> bool:
     if unit.is_symlink() or not unit.is_file():
         return False
@@ -1324,7 +1356,11 @@ def is_managed_systemd_unit(unit: Path) -> bool:
     except OSError:
         return False
     lines = content.splitlines()
-    return bool(lines) and lines[0].strip() == SYSTEMD_UNIT_MARKER
+    if not lines:
+        return False
+    if lines[0].strip() == SYSTEMD_UNIT_MARKER:
+        return True
+    return _is_legacy_managed_unit_lines(lines)
 
 
 def _run_systemctl(args: list[str]) -> tuple[bool, str]:

@@ -860,6 +860,37 @@ class CliIntegrationTests(unittest.TestCase):
         self.run_cli("uninstall-service")
         self.assertFalse(unit.exists())
 
+    def test_service_upgrades_and_removes_legacy_v1_unit(self) -> None:
+        unit = self.config_home / "systemd" / "user" / "omarchy-primary-mirror.service"
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        legacy_unit = (
+            "[Unit]\n"
+            "Description=Omarchy Primary Selection Mirror Daemon\n"
+            "PartOf=graphical-session.target\n"
+            "After=graphical-session.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"ExecStart={SCRIPT_PATH.resolve()} start --foreground\n"
+            "Restart=on-failure\n"
+            "RestartSec=2\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=graphical-session.target\n"
+        )
+        unit.write_text(legacy_unit, encoding="utf-8")
+
+        st = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertTrue(st["service_installed"])
+
+        self.run_cli("install-service")
+        self.assertTrue(unit.read_text(encoding="utf-8").startswith(mirror.SYSTEMD_UNIT_MARKER + "\n"))
+
+        # Legacy unit can also be directly uninstalled
+        unit.write_text(legacy_unit, encoding="utf-8")
+        self.run_cli("uninstall-service")
+        self.assertFalse(unit.exists())
+
     def test_service_preserves_unmanaged_units_and_symlinks(self) -> None:
         unit = self.config_home / "systemd" / "user" / "omarchy-primary-mirror.service"
         unit.parent.mkdir(parents=True, exist_ok=True)
