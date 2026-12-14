@@ -926,7 +926,126 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertTrue(unit.is_symlink())
         self.assertTrue(target.exists())
 
+    def test_pause_does_not_wait_for_clipboard_io_and_skips_publish(self) -> None:
+        read_started = threading.Event()
+        allow_read_finish = threading.Event()
+        write_started = threading.Event()
+        allow_write_finish = threading.Event()
+
+        class BlockingSnapshot:
+            def __init__(self, payload: bytes, block_read: bool) -> None:
+                self._payload = payload
+                self._block_read = block_read
+
+            @property
+            def mime_types(self) -> list[str]:
+                return ["text/plain;charset=utf-8"]
+
+            def read(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]:
+                if self._block_read:
+                    read_started.set()
+                    allow_read_finish.wait(timeout=5.0)
+                return self._payload, False
+
+            def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None:
+                return None
+
+        class BlockingBackend:
+            def __init__(self, payload: bytes, *, block_read: bool = False, block_write: bool = False) -> None:
+                self.payload = payload
+                self.block_read = block_read
+                self.block_write = block_write
+                self.writes: list[tuple[bytes, str]] = []
+
+            @contextmanager
+            def open_selection(self) -> Iterator[BlockingSnapshot]:
+                yield BlockingSnapshot(self.payload, self.block_read)
+
+            def write_primary(self, payload: bytes, mime_type: str = "text/plain;charset=utf-8") -> None:
+                if self.block_write:
+                    write_started.set()
+                    allow_write_finish.wait(timeout=5.0)
+                self.writes.append((payload, mime_type))
+
+        old_cfg = os.environ.get("XDG_CONFIG_HOME")
+        old_state = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_CONFIG_HOME"] = str(self.config_home)
+        os.environ["XDG_STATE_HOME"] = str(self.state_home)
+        try:
+            # Case 1: Pause during clipboard read must not block and must prevent publishing.
+            read_backend = BlockingBackend(b"should not publish", block_read=True)
+            results: list[mirror.MirrorResult] = []
+            worker = threading.Thread(
+                target=lambda: results.append(mirror.run_mirror_pass(read_backend, force=False))
+            )
+            worker.start()
+            self.assertTrue(read_started.wait(timeout=2.0), "clipboard read did not start")
+
+            pause_res = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "pause"],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=True,
+            )
+            self.assertIn("paused", pause_res.stdout.lower())
+            self.assertTrue(worker.is_alive(), "pause should complete while clipboard read is still blocked")
+
+            allow_read_finish.set()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].action, "skipped")
+            self.assertEqual(results[0].reason, "paused")
+            self.assertEqual(read_backend.writes, [])
+            st_after_read = mirror.load_state()
+            self.assertTrue(st_after_read["paused"])
+            self.assertEqual(st_after_read["last_skip_reason"], "paused")
+
+            # Case 2: Pause during primary write must not block and must not be clobbered on write completion.
+            self.run_cli("resume")
+            write_backend = BlockingBackend(b"in flight write", block_write=True)
+            results2: list[mirror.MirrorResult] = []
+            worker2 = threading.Thread(
+                target=lambda: results2.append(mirror.run_mirror_pass(write_backend, force=False))
+            )
+            worker2.start()
+            self.assertTrue(write_started.wait(timeout=2.0), "primary write did not start")
+
+            pause_res2 = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "pause"],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=True,
+            )
+            self.assertIn("paused", pause_res2.stdout.lower())
+            self.assertTrue(worker2.is_alive(), "pause should complete while primary write is still blocked")
+
+            allow_write_finish.set()
+            worker2.join(timeout=2.0)
+            self.assertFalse(worker2.is_alive())
+            self.assertEqual(len(results2), 1)
+            self.assertEqual(results2[0].action, "mirrored")
+            st_after_write = mirror.load_state()
+            self.assertTrue(st_after_write["paused"], "paused flag must survive concurrent write completion")
+            self.assertEqual(st_after_write["mirrored_count"], 1)
+        finally:
+            allow_read_finish.set()
+            allow_write_finish.set()
+            if old_cfg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_cfg
+            if old_state is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = old_state
+
     def test_service_reports_systemctl_failures(self) -> None:
+        unit = self.config_home / "systemd" / "user" / "omarchy-primary-mirror.service"
         res_enable = self.run_cli(
             "install-service",
             "--enable",
@@ -935,6 +1054,7 @@ class CliIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(res_enable.returncode, 1)
         self.assertIn("mock systemctl failure on enable", res_enable.stderr)
+        self.assertTrue(unit.exists())
 
         res_uninstall = self.run_cli(
             "uninstall-service",
@@ -943,6 +1063,27 @@ class CliIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(res_uninstall.returncode, 1)
         self.assertIn("mock systemctl failure on disable", res_uninstall.stderr)
+        self.assertIn("incomplete uninstall", res_uninstall.stderr.lower())
+        self.assertTrue(unit.exists(), "unit must be preserved when disable --now fails")
+
+        st = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertTrue(st["service_installed"])
+
+        # Retrying uninstall after stop/disable succeeds should remove the preserved unit.
+        res_retry = self.run_cli("uninstall-service", check=False)
+        self.assertEqual(res_retry.returncode, 0)
+        self.assertFalse(unit.exists())
+
+        # If daemon-reload fails after disable --now succeeded and unit was removed, report error.
+        self.run_cli("install-service")
+        res_reload_fail = self.run_cli(
+            "uninstall-service",
+            check=False,
+            env_extra={"MOCK_SYSTEMCTL_FAIL": "daemon-reload"},
+        )
+        self.assertEqual(res_reload_fail.returncode, 1)
+        self.assertIn("mock systemctl failure on daemon-reload", res_reload_fail.stderr)
+        self.assertFalse(unit.exists())
 
 
 if __name__ == "__main__":

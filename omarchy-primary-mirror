@@ -83,6 +83,10 @@ def lock_path() -> Path:
     return state_dir() / "mirror.lock"
 
 
+def io_lock_path() -> Path:
+    return state_dir() / "mirror-io.lock"
+
+
 def systemd_unit_path() -> Path:
     return xdg_config_home() / "systemd" / "user" / SYSTEMD_SERVICE_NAME
 
@@ -193,6 +197,18 @@ def save_state(st: dict[str, Any], path: Path | None = None) -> None:
 @contextmanager
 def state_lock(path: Path | None = None) -> Iterator[None]:
     target = path or lock_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def mirror_io_lock(path: Path | None = None) -> Iterator[None]:
+    target = path or io_lock_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -680,6 +696,177 @@ class MirrorResult:
         }
 
 
+@dataclass(frozen=True)
+class _MirrorCandidate:
+    payload: bytes
+    digest: str
+
+
+@dataclass(frozen=True)
+class _StateUpdate:
+    increment_skipped: bool = False
+    increment_mirrored: bool = False
+    last_mirrored_hash: str | None = None
+    last_mirrored_bytes: int | None = None
+    last_mirrored_at: int | None = None
+    last_skip_reason: str | None = None
+    last_error: str | None = None
+
+
+def _apply_state_update(st: dict[str, Any], update: _StateUpdate) -> None:
+    if update.increment_skipped:
+        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+    if update.increment_mirrored:
+        st["mirrored_count"] = int(st.get("mirrored_count", 0)) + 1
+    if update.last_mirrored_hash is not None:
+        st["last_mirrored_hash"] = update.last_mirrored_hash
+    if update.last_mirrored_bytes is not None:
+        st["last_mirrored_bytes"] = update.last_mirrored_bytes
+    if update.last_mirrored_at is not None:
+        st["last_mirrored_at"] = update.last_mirrored_at
+    if update.last_skip_reason is not None:
+        st["last_skip_reason"] = update.last_skip_reason
+    if update.last_error is not None:
+        st["last_error"] = update.last_error
+
+
+def _read_clipboard_candidate(
+    cfg: dict[str, Any],
+    last_mirrored_hash: str,
+    backend: ClipboardBackend,
+) -> tuple[_MirrorCandidate | None, MirrorResult | None, _StateUpdate]:
+    max_bytes = int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))
+    try:
+        with backend.open_selection() as selection:
+            if selection is None:
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="empty"),
+                    _StateUpdate(last_skip_reason="empty", last_error=""),
+                )
+
+            mime_types = selection.mime_types
+            if not mime_types:
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="empty"),
+                    _StateUpdate(last_skip_reason="empty", last_error=""),
+                )
+
+            if cfg.get("skip_sensitive", True) and is_sensitive_mime_list(
+                mime_types, cfg.get("sensitive_mime_hints", DEFAULT_SENSITIVE_MIME_HINTS)
+            ):
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="sensitive_mime"),
+                    _StateUpdate(
+                        increment_skipped=True,
+                        last_skip_reason="sensitive_mime",
+                        last_error="",
+                    ),
+                )
+
+            chosen_mime = select_allowed_mime(
+                mime_types, cfg.get("allowed_mime_types", DEFAULT_ALLOWED_MIME_TYPES)
+            )
+            if chosen_mime is None:
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="unsupported_mime"),
+                    _StateUpdate(
+                        increment_skipped=True,
+                        last_skip_reason="unsupported_mime",
+                        last_error="",
+                    ),
+                )
+
+            payload, truncated = selection.read(chosen_mime, max_bytes)
+
+            if truncated or len(payload) > max_bytes:
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="oversized"),
+                    _StateUpdate(
+                        increment_skipped=True,
+                        last_skip_reason="oversized",
+                        last_error="",
+                    ),
+                )
+
+            if not payload:
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="empty"),
+                    _StateUpdate(last_skip_reason="empty", last_error=""),
+                )
+
+            try:
+                payload.decode("utf-8")
+            except UnicodeDecodeError:
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="invalid_utf8"),
+                    _StateUpdate(
+                        increment_skipped=True,
+                        last_skip_reason="invalid_utf8",
+                        last_error="",
+                    ),
+                )
+
+            digest = sha256_hex(payload)
+
+            if digest == last_mirrored_hash:
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="duplicate", digest=digest),
+                    _StateUpdate(last_skip_reason="duplicate", last_error=""),
+                )
+
+            try:
+                current_primary = selection.read_primary("text/plain;charset=utf-8", max_bytes)
+            except Exception:
+                current_primary = None
+
+            if current_primary is not None and sha256_hex(current_primary) == digest:
+                return (
+                    None,
+                    MirrorResult(action="skipped", reason="already_in_primary", digest=digest),
+                    _StateUpdate(
+                        last_mirrored_hash=digest,
+                        last_skip_reason="already_in_primary",
+                        last_error="",
+                    ),
+                )
+    except SelectionChangedError:
+        return (
+            None,
+            MirrorResult(action="skipped", reason="selection_changed"),
+            _StateUpdate(
+                increment_skipped=True,
+                last_skip_reason="selection_changed",
+                last_error="",
+            ),
+        )
+    except SelectionUnverifiableError as exc:
+        return (
+            None,
+            MirrorResult(action="skipped", reason="unverifiable_selection"),
+            _StateUpdate(
+                increment_skipped=True,
+                last_skip_reason="unverifiable_selection",
+                last_error=str(exc),
+            ),
+        )
+    except Exception as exc:
+        return (
+            None,
+            MirrorResult(action="error", reason=f"read_clipboard_failed: {exc}"),
+            _StateUpdate(last_error=str(exc)),
+        )
+
+    return _MirrorCandidate(payload=payload, digest=digest), None, _StateUpdate()
+
+
 def mirror_once(
     cfg: dict[str, Any],
     st: dict[str, Any],
@@ -689,110 +876,124 @@ def mirror_once(
     now_ts: int | None = None,
 ) -> MirrorResult:
     if st.get("paused", False) and not force:
-        st["last_skip_reason"] = "paused"
+        _apply_state_update(st, _StateUpdate(last_skip_reason="paused"))
         return MirrorResult(action="skipped", reason="paused")
 
-    max_bytes = int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))
-    try:
-        with backend.open_selection() as selection:
-            if selection is None:
-                st["last_skip_reason"] = "empty"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="empty")
+    candidate, early_result, early_update = _read_clipboard_candidate(
+        cfg,
+        str(st.get("last_mirrored_hash", "")),
+        backend,
+    )
+    if early_result is not None or candidate is None:
+        _apply_state_update(st, early_update)
+        assert early_result is not None
+        return early_result
 
-            mime_types = selection.mime_types
-            if not mime_types:
-                st["last_skip_reason"] = "empty"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="empty")
-
-            if cfg.get("skip_sensitive", True) and is_sensitive_mime_list(
-                mime_types, cfg.get("sensitive_mime_hints", DEFAULT_SENSITIVE_MIME_HINTS)
-            ):
-                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-                st["last_skip_reason"] = "sensitive_mime"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="sensitive_mime")
-
-            chosen_mime = select_allowed_mime(
-                mime_types, cfg.get("allowed_mime_types", DEFAULT_ALLOWED_MIME_TYPES)
-            )
-            if chosen_mime is None:
-                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-                st["last_skip_reason"] = "unsupported_mime"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="unsupported_mime")
-
-            payload, truncated = selection.read(chosen_mime, max_bytes)
-
-            if truncated or len(payload) > max_bytes:
-                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-                st["last_skip_reason"] = "oversized"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="oversized")
-
-            if not payload:
-                st["last_skip_reason"] = "empty"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="empty")
-
-            try:
-                payload.decode("utf-8")
-            except UnicodeDecodeError:
-                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-                st["last_skip_reason"] = "invalid_utf8"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="invalid_utf8")
-
-            digest = sha256_hex(payload)
-
-            if digest == st.get("last_mirrored_hash", ""):
-                st["last_skip_reason"] = "duplicate"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="duplicate", digest=digest)
-
-            try:
-                current_primary = selection.read_primary("text/plain;charset=utf-8", max_bytes)
-            except Exception:
-                current_primary = None
-
-            if current_primary is not None and sha256_hex(current_primary) == digest:
-                st["last_mirrored_hash"] = digest
-                st["last_skip_reason"] = "already_in_primary"
-                st["last_error"] = ""
-                return MirrorResult(action="skipped", reason="already_in_primary", digest=digest)
-    except SelectionChangedError:
-        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-        st["last_skip_reason"] = "selection_changed"
-        st["last_error"] = ""
-        return MirrorResult(action="skipped", reason="selection_changed")
-    except SelectionUnverifiableError as exc:
-        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
-        st["last_skip_reason"] = "unverifiable_selection"
-        st["last_error"] = str(exc)
-        return MirrorResult(action="skipped", reason="unverifiable_selection")
-    except Exception as exc:
-        st["last_error"] = str(exc)
-        return MirrorResult(action="error", reason=f"read_clipboard_failed: {exc}")
+    if st.get("paused", False) and not force:
+        _apply_state_update(st, _StateUpdate(last_skip_reason="paused"))
+        return MirrorResult(action="skipped", reason="paused")
 
     try:
-        backend.write_primary(payload, "text/plain;charset=utf-8")
+        backend.write_primary(candidate.payload, "text/plain;charset=utf-8")
     except Exception as exc:
-        st["last_error"] = str(exc)
+        _apply_state_update(st, _StateUpdate(last_error=str(exc)))
         return MirrorResult(action="error", reason=f"write_primary_failed: {exc}")
 
-    st["mirrored_count"] = int(st.get("mirrored_count", 0)) + 1
-    st["last_mirrored_hash"] = digest
-    st["last_mirrored_bytes"] = len(payload)
-    st["last_mirrored_at"] = int(time.time()) if now_ts is None else now_ts
-    st["last_skip_reason"] = ""
-    st["last_error"] = ""
+    _apply_state_update(
+        st,
+        _StateUpdate(
+            increment_mirrored=True,
+            last_mirrored_hash=candidate.digest,
+            last_mirrored_bytes=len(candidate.payload),
+            last_mirrored_at=int(time.time()) if now_ts is None else now_ts,
+            last_skip_reason="",
+            last_error="",
+        ),
+    )
     return MirrorResult(
         action="mirrored",
         reason="ok",
-        bytes_mirrored=len(payload),
-        digest=digest,
+        bytes_mirrored=len(candidate.payload),
+        digest=candidate.digest,
     )
+
+
+def run_mirror_pass(
+    backend: ClipboardBackend,
+    *,
+    force: bool = False,
+    now_ts: int | None = None,
+) -> MirrorResult:
+    with mirror_io_lock():
+        with state_lock():
+            cfg = load_config()
+            st = load_state()
+            if st.get("paused", False) and not force:
+                _apply_state_update(st, _StateUpdate(last_skip_reason="paused"))
+                save_state(st)
+                return MirrorResult(action="skipped", reason="paused")
+            last_mirrored_hash = str(st.get("last_mirrored_hash", ""))
+
+        candidate, early_result, early_update = _read_clipboard_candidate(
+            cfg,
+            last_mirrored_hash,
+            backend,
+        )
+        if early_result is not None or candidate is None:
+            with state_lock():
+                st = load_state()
+                _apply_state_update(st, early_update)
+                save_state(st)
+            assert early_result is not None
+            return early_result
+
+        with state_lock():
+            st = load_state()
+            if st.get("paused", False) and not force:
+                _apply_state_update(st, _StateUpdate(last_skip_reason="paused"))
+                save_state(st)
+                return MirrorResult(action="skipped", reason="paused")
+            if candidate.digest == st.get("last_mirrored_hash", ""):
+                _apply_state_update(
+                    st,
+                    _StateUpdate(last_skip_reason="duplicate", last_error=""),
+                )
+                save_state(st)
+                return MirrorResult(
+                    action="skipped",
+                    reason="duplicate",
+                    digest=candidate.digest,
+                )
+
+        try:
+            backend.write_primary(candidate.payload, "text/plain;charset=utf-8")
+        except Exception as exc:
+            with state_lock():
+                st = load_state()
+                _apply_state_update(st, _StateUpdate(last_error=str(exc)))
+                save_state(st)
+            return MirrorResult(action="error", reason=f"write_primary_failed: {exc}")
+
+        with state_lock():
+            st = load_state()
+            _apply_state_update(
+                st,
+                _StateUpdate(
+                    increment_mirrored=True,
+                    last_mirrored_hash=candidate.digest,
+                    last_mirrored_bytes=len(candidate.payload),
+                    last_mirrored_at=int(time.time()) if now_ts is None else now_ts,
+                    last_skip_reason="",
+                    last_error="",
+                ),
+            )
+            save_state(st)
+        return MirrorResult(
+            action="mirrored",
+            reason="ok",
+            bytes_mirrored=len(candidate.payload),
+            digest=candidate.digest,
+        )
 
 
 @dataclass(frozen=True)
@@ -1228,11 +1429,7 @@ def cmd_status(as_json: bool) -> int:
 
 def cmd_once(force: bool, as_json: bool) -> int:
     backend = WaylandClipboardBackend()
-    with state_lock():
-        cfg = load_config()
-        st = load_state()
-        result = mirror_once(cfg, st, backend, force=force)
-        save_state(st)
+    result = run_mirror_pass(backend, force=force)
     if as_json:
         print(json.dumps(result.to_dict()))
     else:
@@ -1247,11 +1444,7 @@ def cmd_once(force: bool, as_json: bool) -> int:
 
 def cmd_handle_event() -> int:
     backend = WaylandClipboardBackend()
-    with state_lock():
-        cfg = load_config()
-        st = load_state()
-        mirror_once(cfg, st, backend, force=False)
-        save_state(st)
+    run_mirror_pass(backend, force=False)
     return 0
 
 
@@ -1409,17 +1602,19 @@ def cmd_uninstall_service() -> int:
     if not is_managed_systemd_unit(unit):
         print(f"Refusing to remove existing unmanaged systemd unit: {unit}", file=sys.stderr)
         return 1
-    errors: list[str] = []
     ok, detail = _run_systemctl(["disable", "--now", SYSTEMD_SERVICE_NAME])
     if not ok:
-        errors.append(f"disable --now failed: {detail}")
+        print(
+            f"Incomplete uninstall: failed to stop/disable {SYSTEMD_SERVICE_NAME} ({detail}); "
+            f"preserved systemd user unit {unit} so uninstall can be retried.",
+            file=sys.stderr,
+        )
+        return 1
     unit.unlink(missing_ok=True)
     ok, detail = _run_systemctl(["daemon-reload"])
     if not ok:
-        errors.append(f"daemon-reload failed: {detail}")
-    if errors:
         print(
-            f"Removed systemd user unit {unit}, but systemctl reported errors: {'; '.join(errors)}",
+            f"Removed systemd user unit {unit}, but systemctl daemon-reload failed: {detail}",
             file=sys.stderr,
         )
         return 1
