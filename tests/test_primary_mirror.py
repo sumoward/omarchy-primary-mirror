@@ -556,6 +556,26 @@ class WaylandDataControlTests(unittest.TestCase):
         finally:
             comp.stop()
 
+    def test_wayland_defaults_to_wayland_0_when_display_unset(self) -> None:
+        sock = self.root / "wayland-0"
+        comp = FakeWaylandCompositor(
+            sock,
+            selection_mimes=["text/plain;charset=utf-8"],
+            selection_payload=b"default display payload",
+        )
+        comp.start()
+        try:
+            os.environ.pop("WAYLAND_DISPLAY", None)
+            os.environ["XDG_RUNTIME_DIR"] = str(self.root)
+            backend = mirror.WaylandClipboardBackend(timeout=2.0)
+            writes: list[bytes] = []
+            backend.write_primary = lambda data, mime="text/plain;charset=utf-8": writes.append(data)  # type: ignore[method-assign]
+            res = mirror.mirror_once(mirror.default_config(), mirror.default_state(), backend)
+            self.assertEqual(res.action, "mirrored")
+            self.assertEqual(writes, [b"default display payload"])
+        finally:
+            comp.stop()
+
     def test_wayland_primary_selection_prevents_loop(self) -> None:
         sock = self.root / "wl-primary.sock"
         comp = FakeWaylandCompositor(

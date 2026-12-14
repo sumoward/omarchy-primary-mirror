@@ -273,9 +273,7 @@ def _wl_unpack_string(buf: bytes, offset: int) -> tuple[str, int]:
 
 
 def _wayland_socket_path() -> Path:
-    display = os.environ.get("WAYLAND_DISPLAY", "").strip()
-    if not display:
-        raise SelectionUnverifiableError("WAYLAND_DISPLAY is not set")
+    display = os.environ.get("WAYLAND_DISPLAY", "").strip() or "wayland-0"
     if os.path.isabs(display):
         return Path(display)
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
