@@ -1226,13 +1226,149 @@ def cmd_status(as_json: bool) -> int:
     return 0
 
 
-def cmd_once(force: bool, as_json: bool) -> int:
-    backend = WaylandClipboardBackend()
+def run_mirror_transaction(
+    backend: ClipboardBackend,
+    *,
+    force: bool = False,
+    now_ts: int | None = None,
+) -> MirrorResult:
+    """Run one mirror cycle without holding state_lock() during clipboard I/O.
+
+    This keeps control commands like `pause` responsive even if a clipboard
+    source stalls, and re-checks paused state before writing to primary.
+    """
     with state_lock():
         cfg = load_config()
         st = load_state()
-        result = mirror_once(cfg, st, backend, force=force)
+        if st.get("paused", False) and not force:
+            st["last_skip_reason"] = "paused"
+            save_state(st)
+            return MirrorResult(action="skipped", reason="paused")
+        last_mirrored_hash = str(st.get("last_mirrored_hash", ""))
+
+    max_bytes = int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))
+    payload: bytes | None = None
+    digest = ""
+    skip_reason: str | None = None
+    count_as_skip = False
+    error_reason: str | None = None
+    error_msg = ""
+    update_hash_only = False
+
+    try:
+        with backend.open_selection() as selection:
+            if selection is None or not selection.mime_types:
+                skip_reason = "empty"
+            elif cfg.get("skip_sensitive", True) and is_sensitive_mime_list(
+                selection.mime_types,
+                cfg.get("sensitive_mime_hints", DEFAULT_SENSITIVE_MIME_HINTS),
+            ):
+                skip_reason = "sensitive_mime"
+                count_as_skip = True
+            else:
+                chosen_mime = select_allowed_mime(
+                    selection.mime_types,
+                    cfg.get("allowed_mime_types", DEFAULT_ALLOWED_MIME_TYPES),
+                )
+                if chosen_mime is None:
+                    skip_reason = "unsupported_mime"
+                    count_as_skip = True
+                else:
+                    raw, truncated = selection.read(chosen_mime, max_bytes)
+                    if truncated or len(raw) > max_bytes:
+                        skip_reason = "oversized"
+                        count_as_skip = True
+                    elif not raw:
+                        skip_reason = "empty"
+                    else:
+                        try:
+                            raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            skip_reason = "invalid_utf8"
+                            count_as_skip = True
+                        else:
+                            digest = sha256_hex(raw)
+                            if digest == last_mirrored_hash:
+                                skip_reason = "duplicate"
+                            else:
+                                try:
+                                    current_primary = selection.read_primary(
+                                        "text/plain;charset=utf-8", max_bytes
+                                    )
+                                except Exception:
+                                    current_primary = None
+                                if current_primary is not None and sha256_hex(current_primary) == digest:
+                                    skip_reason = "already_in_primary"
+                                    update_hash_only = True
+                                else:
+                                    payload = raw
+    except SelectionChangedError:
+        skip_reason = "selection_changed"
+        count_as_skip = True
+    except SelectionUnverifiableError as exc:
+        skip_reason = "unverifiable_selection"
+        count_as_skip = True
+        error_msg = str(exc)
+    except Exception as exc:
+        error_reason = f"read_clipboard_failed: {exc}"
+        error_msg = str(exc)
+
+    if skip_reason is not None or error_reason is not None:
+        with state_lock():
+            st = load_state()
+            if error_reason is not None:
+                st["last_error"] = error_msg
+                save_state(st)
+                return MirrorResult(action="error", reason=error_reason)
+            if count_as_skip:
+                st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+            if update_hash_only:
+                st["last_mirrored_hash"] = digest
+            st["last_skip_reason"] = skip_reason
+            st["last_error"] = error_msg
+            save_state(st)
+            return MirrorResult(action="skipped", reason=skip_reason, digest=digest)
+
+    # Re-check paused state before writing to primary in case user paused mid-read.
+    with state_lock():
+        st = load_state()
+        if st.get("paused", False) and not force:
+            st["last_skip_reason"] = "paused"
+            save_state(st)
+            return MirrorResult(action="skipped", reason="paused")
+
+    assert payload is not None
+    try:
+        backend.write_primary(payload, "text/plain;charset=utf-8")
+    except Exception as exc:
+        with state_lock():
+            st = load_state()
+            st["last_error"] = str(exc)
+            save_state(st)
+        return MirrorResult(action="error", reason=f"write_primary_failed: {exc}")
+
+    ts = int(now_ts if now_ts is not None else time.time())
+    with state_lock():
+        st = load_state()
+        st["mirrored_count"] = int(st.get("mirrored_count", 0)) + 1
+        st["last_mirrored_hash"] = digest
+        st["last_mirrored_bytes"] = len(payload)
+        st["last_mirrored_at"] = ts
+        st["last_skip_reason"] = ""
+        st["last_error"] = ""
         save_state(st)
+
+    return MirrorResult(
+        action="mirrored",
+        reason="ok",
+        bytes_mirrored=len(payload),
+        digest=digest,
+    )
+
+
+def cmd_once(force: bool, as_json: bool) -> int:
+    backend = WaylandClipboardBackend()
+    result = run_mirror_transaction(backend, force=force)
     if as_json:
         print(json.dumps(result.to_dict()))
     else:
@@ -1247,11 +1383,7 @@ def cmd_once(force: bool, as_json: bool) -> int:
 
 def cmd_handle_event() -> int:
     backend = WaylandClipboardBackend()
-    with state_lock():
-        cfg = load_config()
-        st = load_state()
-        mirror_once(cfg, st, backend, force=False)
-        save_state(st)
+    run_mirror_transaction(backend, force=False)
     return 0
 
 

@@ -944,6 +944,69 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertEqual(res_uninstall.returncode, 1)
         self.assertIn("mock systemctl failure on disable", res_uninstall.stderr)
 
+    def test_pause_stays_responsive_during_stalled_clipboard_read(self) -> None:
+        import contextlib
+
+        entered_read = threading.Event()
+        release_read = threading.Event()
+        wrote_primary: list[bytes] = []
+
+        class SlowSelection:
+            mime_types = ["text/plain;charset=utf-8"]
+
+            def read(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]:
+                entered_read.set()
+                release_read.wait(timeout=5.0)
+                return (b"hello while paused", False)
+
+            def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None:
+                return None
+
+        class SlowBackend:
+            @contextlib.contextmanager
+            def open_selection(self):
+                yield SlowSelection()
+
+            def write_primary(self, payload: bytes, mime_type: str = "text/plain;charset=utf-8") -> None:
+                wrote_primary.append(payload)
+
+        result_box: list[mirror.MirrorResult] = []
+        old_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+        os.environ["XDG_CONFIG_HOME"] = str(self.config_home)
+        os.environ["XDG_STATE_HOME"] = str(self.state_home)
+        try:
+            worker = threading.Thread(
+                target=lambda: result_box.append(
+                    mirror.run_mirror_transaction(SlowBackend(), force=False)
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self.assertTrue(entered_read.wait(timeout=2.0))
+
+            # Pause via CLI subprocess while clipboard read is stalled; must complete promptly.
+            t0 = time.monotonic()
+            pause_res = self.run_cli("pause")
+            elapsed = time.monotonic() - t0
+            self.assertEqual(pause_res.returncode, 0)
+            self.assertLess(elapsed, 1.5, f"pause blocked on clipboard read ({elapsed:.2f}s)")
+
+            release_read.set()
+            worker.join(timeout=3.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(result_box), 1)
+            self.assertEqual(result_box[0].action, "skipped")
+            self.assertEqual(result_box[0].reason, "paused")
+            self.assertEqual(wrote_primary, [])
+            self.assertTrue(mirror.load_state()["paused"])
+        finally:
+            release_read.set()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
