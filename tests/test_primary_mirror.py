@@ -454,6 +454,182 @@ class MirrorLogicTests(unittest.TestCase):
         self.assertEqual(changed.writes, [])
 
 
+class _BlockingSelection:
+    def __init__(
+        self,
+        payload: bytes,
+        read_started: threading.Event,
+        allow_read_finish: threading.Event,
+    ) -> None:
+        self._payload = payload
+        self._read_started = read_started
+        self._allow_read_finish = allow_read_finish
+
+    @property
+    def mime_types(self) -> list[str]:
+        return ["text/plain;charset=utf-8"]
+
+    def read(self, mime_type: str, max_bytes: int) -> tuple[bytes, bool]:
+        self._read_started.set()
+        if not self._allow_read_finish.wait(timeout=5.0):
+            raise TimeoutError("test read barrier timed out")
+        return self._payload[:max_bytes], len(self._payload) > max_bytes
+
+    def read_primary(self, mime_type: str, max_bytes: int) -> bytes | None:
+        return None
+
+
+class _BlockingBackend:
+    def __init__(
+        self,
+        payload: bytes,
+        *,
+        read_started: threading.Event | None = None,
+        allow_read_finish: threading.Event | None = None,
+        write_started: threading.Event | None = None,
+        allow_write_finish: threading.Event | None = None,
+    ) -> None:
+        self._payload = payload
+        self._read_started = read_started or threading.Event()
+        self._allow_read_finish = allow_read_finish or threading.Event()
+        if allow_read_finish is None:
+            self._allow_read_finish.set()
+        self._write_started = write_started
+        self._allow_write_finish = allow_write_finish
+        self.writes: list[tuple[bytes, str]] = []
+
+    @contextmanager
+    def open_selection(self) -> Iterator[_BlockingSelection]:
+        yield _BlockingSelection(self._payload, self._read_started, self._allow_read_finish)
+
+    def write_primary(self, payload: bytes, mime_type: str = "text/plain;charset=utf-8") -> None:
+        if self._write_started is not None:
+            self._write_started.set()
+        if self._allow_write_finish is not None:
+            if not self._allow_write_finish.wait(timeout=5.0):
+                raise TimeoutError("test write barrier timed out")
+        self.writes.append((payload, mime_type))
+
+
+class PauseConcurrencyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._orig_config = os.environ.get("XDG_CONFIG_HOME")
+        self._orig_state = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_CONFIG_HOME"] = str(self.root / "config")
+        os.environ["XDG_STATE_HOME"] = str(self.root / "state")
+
+    def tearDown(self) -> None:
+        if self._orig_config is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = self._orig_config
+        if self._orig_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self._orig_state
+        self.tmp.cleanup()
+
+    def test_pause_succeeds_immediately_during_blocked_read_and_aborts_publish(self) -> None:
+        read_started = threading.Event()
+        allow_read_finish = threading.Event()
+        backend = _BlockingBackend(
+            b"secret copied while pausing",
+            read_started=read_started,
+            allow_read_finish=allow_read_finish,
+        )
+        results: list[mirror.MirrorResult] = []
+
+        worker = threading.Thread(
+            target=lambda: results.append(mirror.execute_mirror_pass(backend, force=False)),
+            daemon=True,
+        )
+        worker.start()
+        self.assertTrue(read_started.wait(timeout=2.0), "clipboard read did not start")
+
+        t0 = time.monotonic()
+        rc = mirror.cmd_pause(True)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 0.5, "cmd_pause blocked behind clipboard read")
+        self.assertTrue(mirror.load_state()["paused"])
+
+        allow_read_finish.set()
+        worker.join(timeout=3.0)
+        self.assertFalse(worker.is_alive())
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].action, "skipped")
+        self.assertEqual(results[0].reason, "paused")
+        self.assertEqual(backend.writes, [])
+        st = mirror.load_state()
+        self.assertTrue(st["paused"])
+        self.assertEqual(st["mirrored_count"], 0)
+
+    def test_pause_and_resume_during_read_aborts_stale_publish(self) -> None:
+        read_started = threading.Event()
+        allow_read_finish = threading.Event()
+        backend = _BlockingBackend(
+            b"stale pre-pause payload",
+            read_started=read_started,
+            allow_read_finish=allow_read_finish,
+        )
+        results: list[mirror.MirrorResult] = []
+
+        worker = threading.Thread(
+            target=lambda: results.append(mirror.execute_mirror_pass(backend, force=False)),
+            daemon=True,
+        )
+        worker.start()
+        self.assertTrue(read_started.wait(timeout=2.0))
+
+        self.assertEqual(mirror.cmd_pause(True), 0)
+        self.assertEqual(mirror.cmd_pause(False), 0)
+
+        allow_read_finish.set()
+        worker.join(timeout=3.0)
+        self.assertFalse(worker.is_alive())
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].action, "skipped")
+        self.assertEqual(results[0].reason, "paused")
+        self.assertEqual(backend.writes, [])
+
+    def test_pause_succeeds_immediately_during_blocked_primary_write(self) -> None:
+        write_started = threading.Event()
+        allow_write_finish = threading.Event()
+        backend = _BlockingBackend(
+            b"payload during slow write",
+            write_started=write_started,
+            allow_write_finish=allow_write_finish,
+        )
+        results: list[mirror.MirrorResult] = []
+
+        worker = threading.Thread(
+            target=lambda: results.append(mirror.execute_mirror_pass(backend, force=False)),
+            daemon=True,
+        )
+        worker.start()
+        self.assertTrue(write_started.wait(timeout=2.0), "primary write did not start")
+
+        t0 = time.monotonic()
+        rc = mirror.cmd_pause(True)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 0.5, "cmd_pause blocked behind primary write")
+        self.assertTrue(mirror.load_state()["paused"])
+
+        allow_write_finish.set()
+        worker.join(timeout=3.0)
+        self.assertFalse(worker.is_alive())
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].action, "mirrored")
+        # Pause state updated concurrently must not be clobbered when write finishes.
+        self.assertTrue(mirror.load_state()["paused"])
+
+
 class WaylandDataControlTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -927,6 +1103,7 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertTrue(target.exists())
 
     def test_service_reports_systemctl_failures(self) -> None:
+        unit = self.config_home / "systemd" / "user" / "omarchy-primary-mirror.service"
         res_enable = self.run_cli(
             "install-service",
             "--enable",
@@ -935,6 +1112,10 @@ class CliIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(res_enable.returncode, 1)
         self.assertIn("mock systemctl failure on enable", res_enable.stderr)
+        self.assertTrue(unit.exists())
+
+        log_path = self.mock_dir / "systemctl.log"
+        log_path.write_text("", encoding="utf-8")
 
         res_uninstall = self.run_cli(
             "uninstall-service",
@@ -943,6 +1124,30 @@ class CliIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(res_uninstall.returncode, 1)
         self.assertIn("mock systemctl failure on disable", res_uninstall.stderr)
+        self.assertIn("preserved", res_uninstall.stderr)
+        # Unit file must be preserved when disable --now fails so uninstall can be retried.
+        self.assertTrue(unit.exists())
+        self.assertEqual(
+            log_path.read_text(encoding="utf-8").splitlines(),
+            ["--user disable --now omarchy-primary-mirror.service"],
+        )
+
+        # Retrying uninstall after systemctl succeeds removes the unit cleanly.
+        res_retry = self.run_cli("uninstall-service", check=False)
+        self.assertEqual(res_retry.returncode, 0)
+        self.assertFalse(unit.exists())
+
+        # If disable --now succeeds but daemon-reload fails, unit is unlinked and error is reported.
+        self.run_cli("install-service")
+        self.assertTrue(unit.exists())
+        res_reload_fail = self.run_cli(
+            "uninstall-service",
+            check=False,
+            env_extra={"MOCK_SYSTEMCTL_FAIL": "daemon-reload"},
+        )
+        self.assertEqual(res_reload_fail.returncode, 1)
+        self.assertIn("daemon-reload failed", res_reload_fail.stderr)
+        self.assertFalse(unit.exists())
 
 
 if __name__ == "__main__":
