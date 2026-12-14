@@ -1006,17 +1006,13 @@ def run_mirror_pass(
                     digest=candidate.digest,
                 )
 
-        try:
-            backend.write_primary(candidate.payload, "text/plain;charset=utf-8")
-        except Exception as exc:
-            with state_lock():
-                st = load_state()
+            try:
+                backend.write_primary(candidate.payload, "text/plain;charset=utf-8")
+            except Exception as exc:
                 _apply_state_update(st, _StateUpdate(last_error=str(exc)))
                 save_state(st)
-            return MirrorResult(action="error", reason=f"write_primary_failed: {exc}")
+                return MirrorResult(action="error", reason=f"write_primary_failed: {exc}")
 
-        with state_lock():
-            st = load_state()
             _apply_state_update(
                 st,
                 _StateUpdate(
