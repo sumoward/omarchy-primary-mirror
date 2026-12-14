@@ -715,6 +715,49 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertFalse(st_stopped["running"])
         self.assertEqual(st_stopped["mode"], "stopped")
 
+    def test_relative_foreground_daemon_verified_from_other_cwd(self) -> None:
+        proc = subprocess.Popen(
+            [sys.executable, "./omarchy-primary-mirror", "start", "--foreground"],
+            cwd=str(REPO_ROOT),
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            pid_file = self.state_home / "omarchy" / "primary-mirror" / "daemon.pid"
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not pid_file.exists():
+                time.sleep(0.05)
+            self.assertTrue(pid_file.exists())
+
+            st_res = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "status", "--json"],
+                cwd=str(self.root),
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            st = json.loads(st_res.stdout)
+            self.assertTrue(st["running"])
+            self.assertEqual(st["pid"], proc.pid)
+
+            subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "stop"],
+                cwd=str(self.root),
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
     def test_stop_does_not_signal_unrelated_or_reused_pid(self) -> None:
         decoy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:

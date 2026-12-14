@@ -845,7 +845,18 @@ def _pidfd_matches_pid(pidfd: int, expected_pid: int) -> bool:
     return False
 
 
-def _cmdline_matches_daemon(cmdline: list[str], expected_script: str) -> bool:
+def _read_proc_cwd(pid: int) -> Path | None:
+    try:
+        return Path(os.readlink(f"/proc/{pid}/cwd"))
+    except OSError:
+        return None
+
+
+def _cmdline_matches_daemon(
+    cmdline: list[str],
+    expected_script: str,
+    pid: int | None = None,
+) -> bool:
     if "start" not in cmdline or "--foreground" not in cmdline:
         return False
     expected_path = Path(expected_script)
@@ -853,16 +864,22 @@ def _cmdline_matches_daemon(cmdline: list[str], expected_script: str) -> bool:
         expected_resolved = expected_path.resolve()
     except OSError:
         expected_resolved = expected_path
+    proc_cwd = _read_proc_cwd(pid) if pid is not None else None
     for arg in cmdline:
         if not arg:
             continue
+        arg_path = Path(arg)
+        if not arg_path.is_absolute() and proc_cwd is not None:
+            candidate = proc_cwd / arg_path
+        else:
+            candidate = arg_path
         try:
-            if Path(arg).resolve() == expected_resolved:
+            if candidate.resolve() == expected_resolved:
                 return True
         except OSError:
             pass
         try:
-            if os.path.samefile(arg, expected_script):
+            if os.path.samefile(candidate, expected_script):
                 return True
         except OSError:
             pass
@@ -932,7 +949,7 @@ def open_verified_daemon_pidfd(
             or stat_info[0] == "Z"
             or stat_info[1] != record.starttime
             or cmdline is None
-            or not _cmdline_matches_daemon(cmdline, record.script)
+            or not _cmdline_matches_daemon(cmdline, record.script, pid=record.pid)
             or not _pidfd_matches_pid(pidfd, record.pid)
         ):
             os.close(pidfd)
