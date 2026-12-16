@@ -170,3 +170,10 @@ Runs the Python unit test suite (mocked clipboard events, sensitive-MIME skippin
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Documentation
+
+- Wiki seed (to be published to the GitHub wiki): [wiki/Home.md](wiki/Home.md); once published: https://github.com/sumoward/omarchy-primary-mirror/wiki
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security: [SECURITY.md](SECURITY.md)
+- Code of conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
