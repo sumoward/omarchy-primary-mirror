@@ -8,6 +8,8 @@ A lightweight Wayland clipboard-to-primary selection mirror daemon and Omarchy b
 
 ![Preview](preview.png)
 
+> **Styling:** The popup panel uses a Financial Times-inspired look — paper `#fff1e5`, cards `#fff7ef`, ink `#33302e`, muted `#66605c`, claret `#990f3d`, teal `#0d7680`, rules `#ccc1b7`, and Georgia display headings with clean rules. The bar widget itself stays tasteful and theme-aware, and theme status colours are kept for urgent semantics. `preview.png` predates this restyle and is stale until it is recaptured on Omarchy; there is no preview-generation script in this repo.
+
 ## Why
 
 On Linux/Wayland, middle-click paste reads from the **primary selection**, while Ctrl+C / Copy buttons in Electron apps, browsers, and clipboard-only TUIs only write to the **regular clipboard**. Primary Mirror bridges that gap safely:
@@ -177,3 +179,7 @@ MIT — see [LICENSE](LICENSE).
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security: [SECURITY.md](SECURITY.md)
 - Code of conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
+## Styling
+
+Financial Times look and feel: salmon paper (`#fff1e5`), dark ink (`#33302e`), claret (`#990f3d`) and teal (`#0d7680`) accents, clean rules and serif display headings. Status colours for warnings/errors are retained. Preview images may need recapture on Omarchy to reflect the current styling.
